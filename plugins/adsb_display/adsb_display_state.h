@@ -590,13 +590,7 @@ struct MapDisplayState
     DownloadQueue download_queue;
     TrailHistory trail_history;
 
-    // ── GUI-settable parameters (H6 thread-safety) ─────────────────────
-    // set_parameter (GUI thread) writes these under the SharedParams mutex;
-    // process() (worker) takes one snapshot per frame into `cur` and every
-    // layer reads from `cur`. Reconfiguring worker-owned stateful objects
-    // (download_queue / tile_cache / trail_history) is deferred to the worker
-    // via params_dirty. Excludes the viewport fields (atomics below) and any
-    // worker-tracked / internal state (max_range_km, offsets, caches, ...).
+    // ── parameters ─────────────────────────────────────────────────────
     struct Params
     {
         int32_t width = 1200;
@@ -703,9 +697,6 @@ struct MapDisplayState
     std::vector<AircraftView> panel_aircraft;
 
     // ── viewport (bidirectional: set_parameter + ui_input + process) ───
-    // Atomic because the GUI thread, the event thread, and the worker all
-    // read/write these. Cross-field tearing during a drag is cosmetic and
-    // pre-existing — no mutex (matches the existing interactive_view etc).
     std::atomic<int32_t> view_mode{0};
     std::atomic<double> center_lat{51.5};
     std::atomic<double> center_lon{-0.1};

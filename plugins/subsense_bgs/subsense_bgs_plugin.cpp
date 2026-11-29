@@ -17,9 +17,6 @@
 #include "subsense_gpu_pipeline.h"
 #endif
 
-// GUI-thread-set parameters, snapshotted on the worker (H6). The SuBSENSE
-// detector is worker-owned: CPU process() applies the snapshot on a dirty
-// flag; record_gpu reads the snapshot directly.
 struct Params
 {
     int32_t bg_samples = 50;
@@ -39,7 +36,6 @@ struct SubsenseBgsState
     cv::Mat fg_mask;
     SpcFrame output_frame;
 
-    // cross-thread parameter block (GUI writes, worker snapshots per frame)
     spc::SharedParams<Params> params;
     std::atomic<bool> params_dirty{false};
     // cached detection mask
@@ -170,8 +166,6 @@ static bool try_init_gpu(SubsenseBgsState* s)
 static int set_parameter(SpcPluginInstance* inst, const char* name, const SpcParameterDesc* value)
 {
     auto* s = state(inst);
-    // Mutate the shared block only; the worker applies it to the detector on
-    // the dirty flag (CPU) / reads the snapshot directly (GPU).
     bool matched = s->params.update([&](Params& p) {
         return spc::try_set_int(name, value, "bg_samples", p.bg_samples)
             || spc::try_set_int(name, value, "required_matches", p.required_matches)
@@ -320,7 +314,6 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     if (input_count < 1 || output_count < 2) return -1;
     if (inputs[0].type != SPC_DATA_FRAME || !inputs[0].frame) return SPC_SKIP;
 
-    // apply any GUI-thread parameter change to the worker-owned detector
     if (s->params_dirty.exchange(false, std::memory_order_acquire))
         apply_params(s, s->params.snapshot());
 

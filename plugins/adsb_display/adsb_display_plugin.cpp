@@ -27,7 +27,6 @@
 SPC_PLUGIN_CAST(MapDisplayState)
 SPC_PLUGIN_HOST_SERVICES(MapDisplayState, host)
 
-// convenience alias for the GUI-settable parameter block (H6)
 using Params = MapDisplayState::Params;
 
 // ── descriptor ─────────────────────────────────────────────────────────
@@ -349,10 +348,6 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
     });
     if (!changed) return -1;
 
-    // Defer worker-owned reconfiguration (download_queue / tile_cache /
-    // trail_history) to process() — never touch those objects from the GUI
-    // thread. map_style / custom_server change the tile server; trail_length
-    // changes the trail cap.
     if (std::strcmp(name, "map_style") == 0
         || std::strcmp(name, "custom_server") == 0
         || std::strcmp(name, "trail_length") == 0) {
@@ -743,15 +738,11 @@ static void build_frame(MapDisplayState* s, const SpcStep* step, bool for_gpu)
     const SpcData* inputs = step->inputs;
     const uint32_t input_count = step->input_count;
 
-    // ── per-frame parameter snapshot (H6) ──────────────────────────────
-    // exchange BEFORE snapshot so an edit landing in the window stays flagged
-    // for next frame. Take exactly one snapshot into s->cur; every layer call
-    // below reads from s->cur, so the frame sees a single consistent set.
+    // ── per-frame parameter snapshot ───────────────────────────────────
+    // one snapshot per frame: every layer call below reads s->cur
     const bool params_changed = s->params_dirty.exchange(false, std::memory_order_acquire);
     s->cur = s->params.snapshot();
 
-    // dirty-apply worker-owned stateful objects (never touched from the GUI
-    // thread): tile server (download_queue + tile_cache) and trail length.
     if (params_changed) {
         // trail length cap is cheap and unrelated to the tile server — always apply
         s->trail_history.max_length = s->cur.trail_length;
