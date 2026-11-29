@@ -16,12 +16,9 @@
 #include "vibe_gpu_pipeline.h"
 #endif
 
-// Defaults retuned 2026-07 end-to-end (ViBe→dual_morph→blob_detect→sort_tracker
-// against drone-sim GT on real all-sky footage, tracker at v0.4.0): the earlier
-// threshold 35 / learning_rate 8 point was compensating for the pre-fix tracker,
-// which turned extra detections into ID churn. With matching fixed, higher
-// sensitivity + slower background absorption wins on recall, precision, false
-// tracks, and ID stability simultaneously.
+// Defaults tuned end-to-end (ViBe→dual_morph→blob_detect→sort_tracker against
+// drone-sim GT on real all-sky footage): high sensitivity and slow background
+// absorption win on recall, precision, false tracks, and ID stability together.
 struct Params
 {
     int32_t threshold = 27;
@@ -330,7 +327,7 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     if (input_count > 1 && inputs[1].type == SPC_DATA_FRAME && inputs[1].frame)
         cache_detect_mask(s, inputs[1].frame);
 
-    // GPU path lives entirely in record_gpu (Phase 8). process() is the
+    // GPU path lives entirely in record_gpu. process() is the
     // CPU fallback — entered when the engine demoted GPU for this node
     // or built the node without a subgraph executor.
 
