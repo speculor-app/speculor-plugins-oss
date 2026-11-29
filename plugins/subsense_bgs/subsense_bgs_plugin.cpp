@@ -328,7 +328,7 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     if (input_count > 1 && inputs[1].type == SPC_DATA_FRAME && inputs[1].frame)
         cache_detect_mask(s, inputs[1].frame);
 
-    // GPU path lives entirely in record_gpu (Phase 8). process() is the
+    // GPU path lives entirely in record_gpu. process() is the
     // CPU fallback — entered when the engine demoted GPU for this node
     // or built the node without a subgraph executor.
 
