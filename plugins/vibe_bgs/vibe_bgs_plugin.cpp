@@ -16,10 +16,6 @@
 #include "vibe_gpu_pipeline.h"
 #endif
 
-// GUI-thread-set parameters, snapshotted on the worker (H6). The ViBe detector
-// is worker-owned — its setters must run on the worker from a snapshot, not
-// from set_parameter, so the CPU process() applies the snapshot on a dirty flag
-// and record_gpu reads the snapshot directly.
 // Defaults retuned 2026-07 end-to-end (ViBe→dual_morph→blob_detect→sort_tracker
 // against drone-sim GT on real all-sky footage, tracker at v0.4.0): the earlier
 // threshold 35 / learning_rate 8 point was compensating for the pre-fix tracker,
@@ -43,7 +39,6 @@ struct VibeBgsState
     cv::Mat fg_mask;
     SpcFrame output_frame;
 
-    // cross-thread parameter block (GUI writes, worker snapshots per frame)
     spc::SharedParams<Params> params;
     std::atomic<bool> params_dirty{false};
     // cached detection mask
@@ -176,8 +171,6 @@ static bool try_init_gpu(VibeBgsState* s)
 static int set_parameter(SpcPluginInstance* inst, const char* name, const SpcParameterDesc* value)
 {
     auto* s = state(inst);
-    // Mutate the shared block only; the worker applies it to the detector on
-    // the dirty flag (CPU) / reads the snapshot directly (GPU).
     bool matched = s->params.update([&](Params& p) {
         return spc::try_set_int(name, value, "threshold", p.threshold)
             || spc::try_set_int(name, value, "bg_samples", p.bg_samples)
@@ -327,7 +320,6 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     if (input_count < 1 || output_count < 2) return -1;
     if (inputs[0].type != SPC_DATA_FRAME || !inputs[0].frame) return SPC_SKIP;
 
-    // apply any GUI-thread parameter change to the worker-owned detector
     if (s->params_dirty.exchange(false, std::memory_order_acquire))
         apply_params(s, s->params.snapshot());
 
