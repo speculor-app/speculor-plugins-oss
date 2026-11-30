@@ -40,13 +40,13 @@ common/bgs/        # LITIV-derived CPU algorithm sources (Apache-2.0, © 2015 P-
 plugins/
   vibe_bgs/        # ViBe BGS plugin (CPU + Vulkan GPU)
   subsense_bgs/    # SuBSENSE BGS plugin (CPU + Vulkan GPU)
-  rtl_sdr/         # RTL-SDR I/Q source — source plugin (SPC_NODE_SOURCE, needs SDK ≥ 0.58.0); links librtlsdr LGPL-2.1+ at runtime
+  rtl_sdr/         # RTL-SDR I/Q source — source plugin (SPC_NODE_SOURCE, needs SDK ≥ 0.58.0); links librtlsdr GPL-2.0+ at runtime
   nesdr/           # NooElec NESDR I/Q source; compiles rtl_sdr's device layer. Same ports/params/vtable as
                    #   rtl_sdr, but gates each hardware control on a per-model capability table (nesdr_models.*).
                    #   SPC_MATURITY_EXPERIMENTAL: never run against a NESDR — the table comes from NooElec's
                    #   published specs, and the tests only prove the plugin gates what its own table claims.
                    #   The assumptions are enumerated in its README; check them before trusting a profile
-  kraken_sdr/      # KrakenSDR 5-channel coherent RTL-SDR array source (5 signal ports); compiles rtl_sdr's device layer; links librtlsdr LGPL-2.1+ at runtime
+  kraken_sdr/      # KrakenSDR 5-channel coherent RTL-SDR array source (5 signal ports); compiles rtl_sdr's device layer; links librtlsdr GPL-2.0+ at runtime
   adsb_display/    # ADS-B map (CPU + Vulkan GPU; GPL-3.0). Draws one spc::draw::DrawList (needs SDK >= 0.60.0) with
                    #   CpuDrawer in process() or GpuDrawer in record_gpu(); the static layers (tiles, airspace,
                    #   airports, rings) are drawn on the CPU only when the view changes, and reach the GPU as one Image
