@@ -45,8 +45,6 @@ bundles:
       - from: bin/rtlsdr.dll
         if_present: true
         copy: true
-      - from: bin/ftd2xx.dll        # RTL-SDR FTDI USB backend (optional)
-        if_present: true
 
   passive-radar:
     # kraken_sdr joins the passive-radar bundle dir that speculor-plugins'
