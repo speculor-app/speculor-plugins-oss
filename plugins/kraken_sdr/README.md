@@ -167,5 +167,5 @@ needed for direction finding, not passive radar.
 
 ## Licensing
 
-Apache-2.0 plugin code; loads **librtlsdr (LGPL-2.1+)** at runtime (same as `rtl_sdr`).
+Apache-2.0 plugin code; loads **librtlsdr (GPL-2.0+)** at runtime (same as `rtl_sdr`).
 See `LICENSE` and the repository-root `THIRD_PARTY_NOTICES.md`.

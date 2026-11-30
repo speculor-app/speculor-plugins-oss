@@ -1,4 +1,4 @@
-# RTL-SDR source plugin. librtlsdr (LGPL-2.1+) is loaded at runtime via
+# RTL-SDR source plugin. librtlsdr (GPL-2.0+) is loaded at runtime via
 # LoadLibrary/dlopen — only the rtl-sdr.h header is needed at compile time.
 # RtlSdr.cmake downloads that header (and, on Windows, the prebuilt rtlsdr.dll) at
 # configure time; FindRtlSdr then locates it. If the fetch fails / is offline and no

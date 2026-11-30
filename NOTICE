@@ -15,7 +15,7 @@ obligations:
     in some jurisdictions. See THIRD_PARTY_NOTICES.md and plugins/vibe_bgs/LICENSE.
 
   * plugins/rtl_sdr, plugins/nesdr and plugins/kraken_sdr link librtlsdr
-    (LGPL-2.1-or-later), loaded at runtime. See THIRD_PARTY_NOTICES.md and each
+    (GPL-2.0-or-later), loaded at runtime. See THIRD_PARTY_NOTICES.md and each
     plugins/<name>/LICENSE.
 
     "NooElec" and "NESDR" are trademarks of Nooelec Inc. plugins/nesdr is an
@@ -50,4 +50,4 @@ THIRD_PARTY_NOTICES.md inside the Speculor SDK distribution you build against:
   <https://github.com/speculor-app/speculor-sdk-dist/releases>
 
 Redistributing a built plugin binary carries the corresponding third-party
-attribution (and, for librtlsdr, LGPL relinking) obligations.
+attribution (and, for librtlsdr, GPL source-availability) obligations.

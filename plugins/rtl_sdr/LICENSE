@@ -10,11 +10,11 @@ Linked third-party library
 
 This plugin uses the RTL-SDR API and loads `librtlsdr` at runtime:
 
-    rtl-sdr-blog fork — https://github.com/rtlsdrblog/rtl-sdr-blog
-    GNU Lesser General Public License, version 2.1 or later (LGPL-2.1-or-later).
+    librtlsdr — https://github.com/librtlsdr/librtlsdr
+    GNU General Public License, version 2 or later (GPL-2.0-or-later).
 
 Only the `rtl-sdr.h` header is used at compile time; the library
-(`rtlsdr.dll` / `librtlsdr.so`) is loaded dynamically via `LoadLibrary`/`dlopen`,
-so it remains user-replaceable. Redistributing this plugin alongside that library
-carries the LGPL attribution and source-availability obligations for librtlsdr.
+(`rtlsdr.dll` / `librtlsdr.so`) is loaded dynamically via `LoadLibrary`/`dlopen`.
+Redistributing this plugin alongside that library carries the GPL's attribution
+and source-availability obligations for librtlsdr.
 See the repository-root `THIRD_PARTY_NOTICES.md`.
