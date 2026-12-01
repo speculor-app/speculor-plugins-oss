@@ -53,9 +53,8 @@ bundles:
     # of the librtlsdr runtime: the loader searches each plugin's OWN bundle
     # vendor/ dir, not other bundles'.
     # The ARCHIVE from this manifest shares its name with speculor-plugins'
-    # passive-radar archive; they are published on separate repo release pages
-    # and must not be staged into one directory. The deploy dir is shared by
-    # design.
+    # passive-radar archive, and the app release ships one: its staging step
+    # merges the two (speculor-app: scripts/merge_bundle_archives.py).
     sources: [plugins/kraken_sdr]
     vendor:
       - from: bin/rtlsdr.dll
