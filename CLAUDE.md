@@ -77,6 +77,8 @@ include trees are disjoint, so there is no collision.
 
 `-DSPECULOR_BUILD_TESTS=ON` builds `tests/`; run with `ctest --test-dir build --output-on-failure`. Thirteen tests run per platform in CI, and `Build (Linux)` / `Build (Windows)` are required checks.
 
+The app's nightly also runs this suite under ASan + UBSan (`build.sh --sanitize=address --plugin-tests`, in `build-asan/plugins-oss-build`). It builds against the SDK's source rather than a bundle, instrumented and without LTO, so that tree configures the plugins with `SPC_ENABLE_IPO=OFF`. A UBSan report fails its test there.
+
 **The plugin list is explicit, and that is the trap.** `tests/CMakeLists.txt` holds a `_candidates` list filtered through `if(TARGET ...)` — the filter exists so a plugin held back by the release gate drops out instead of failing the configure, *not* to discover new plugins. Nothing warns you about a plugin you never added; it is simply never tested, which reads exactly like a plugin that passes. (`speculor-plugins` auto-discovers instead, because at ~140 plugins a hand-written list would be stale within a week.)
 
 Four tiers, each registered per plugin so a failure names the plugin:
