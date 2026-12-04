@@ -82,12 +82,15 @@ else()
         string(APPEND CMAKE_C_FLAGS_RELEASE   " -g1")
     endif()
 endif()
+# Off only beside an SDK built without it, as the app's sanitizer trees build
+# theirs: -flto plugins over its plain objects failed a speculor-plugins link.
+option(SPC_ENABLE_IPO "Link Release builds with LTO" ON)
 # clang-cl has no /GL; CMake emits -flto=thin, whose bitcode objects only link
 # under lld-link. CMake picks lld-link for clang-cl by default, but verify —
 # link.exe cannot read those objects and fails obscurely.
 if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_LINKER MATCHES "lld-link")
     message(STATUS "Speculor: IPO off — clang-cl ThinLTO needs lld-link, have ${CMAKE_LINKER}")
-else()
+elseif(SPC_ENABLE_IPO)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 endif()
 
