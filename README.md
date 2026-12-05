@@ -43,8 +43,9 @@ ships no LITIV-derived code.
    [speculor-sdk-dist releases](https://github.com/speculor-app/speculor-sdk-dist/releases)
    and extract it. It is self-contained (ships OpenCV, FFmpeg, Vulkan, spclib + the
    CMake config/helpers) — you need only CMake ≥ 3.24, Ninja and a C++20 compiler.
-   The current plugins require an SDK bundle **≥ 0.58.0** (they are built against the
-   plugin boundary of `SPC_ABI` 58, `speculor/plugin.h`).
+   The current plugins require an SDK bundle **≥ 1.0.0** (they are built against the
+   plugin boundary of `SPC_ABI` 1, `speculor/plugin.h`), and load in Speculor 0.32.0
+   and later.
 
 2. **Build**, pointing `CMAKE_PREFIX_PATH` at the extracted folder:
 
