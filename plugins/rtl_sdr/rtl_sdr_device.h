@@ -1,12 +1,13 @@
 #pragma once
 #include <speculor/sdr_source_helpers.h>
 #include <speculor/plugin_log.h>
-#include <speculor/ring_buffer.h>
 
 #include <rtl-sdr.h>
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -94,7 +95,8 @@ struct RtlSdrApi {
 
 class RtlSdrDevice {
 public:
-    explicit RtlSdrDevice(SpcLogContext* log);
+    // `host`: the clock each delivery is stamped on; null, the process's own
+    explicit RtlSdrDevice(SpcLogContext* log, SpcHost* host = nullptr);
     ~RtlSdrDevice();
 
     // Pass a log context to get the "library missing, here is how to install
@@ -145,17 +147,27 @@ public:
     // Safe to call concurrently with the read thread; non-blocking (no join).
     void request_stop_streaming();
 
-    // data access (consumer side of ring buffer)
-    uint32_t read_iq(int16_t* buffer, uint32_t max_samples);
+    // What the receiver did for the samples of a read: when the first was
+    // taken, on the host's UTC clock, and the rate and centre it reported.
+    struct Taken {
+        int64_t first_utc_ns = 0;
+        uint32_t rate_hz = 0;
+        uint32_t center_hz = 0;
+    };
+
+    // With `taken`, reads no further than the end of the delivery holding the
+    // first sample, so one tuning covers them all.
+    uint32_t read_iq(int16_t* buffer, uint32_t max_samples, Taken* taken = nullptr);
 
     // I/Q sample pairs buffered and ready to read (used to align multi-device
     // reads: a coherent multi-channel source gates on all channels having a
     // full batch before reading equal counts from each)
-    [[nodiscard]] uint32_t available() const { return ring_ ? spc_ring_available(ring_) : 0; }
+    [[nodiscard]] uint32_t available() const;
 
-    // Samples the ring refused because it was full (consumer stalled). For a
-    // coherent array this is not just data loss: each channel drops a different
-    // amount, so the fixed inter-channel alignment is broken until recalibrated.
+    // Samples let go, the oldest first, because the buffer was full (consumer
+    // stalled). For a coherent array this is not just data loss: each channel
+    // drops a different amount, so the fixed inter-channel alignment is broken
+    // until recalibrated.
     [[nodiscard]] uint64_t dropped_samples() const {
         return dropped_.load(std::memory_order_relaxed);
     }
@@ -167,8 +179,19 @@ public:
     [[nodiscard]] bool is_v4() const { return is_v4_; }
 
 private:
+    struct Delivery {
+        uint64_t end;  // one past its last sample, counted from the stream's start
+        int64_t arrived_utc_ns;
+        uint32_t rate_hz;
+        uint32_t center_hz;
+    };
+
     // async callback — called on the read_async thread
     static void async_callback(unsigned char* buf, uint32_t len, void* ctx);
+    void deliver(const unsigned char* buf, uint32_t count);
+
+    // what the receiver reports it is tuned to, for the deliveries to come
+    void tuned();
 
     // thread function that runs rtlsdr_read_async (blocks until cancel)
     void read_thread_fn();
@@ -178,8 +201,18 @@ private:
     void disable_bias_tee_safe();
 
     SpcLogContext* log_;
+    SpcHost* host_;
     rtlsdr_dev_t* dev_ = nullptr;
-    SpcRingBuffer* ring_ = nullptr;
+    // A ring of I/Q pairs. A delivery that does not fit lets the oldest go,
+    // whole deliveries at a time. Guards ring_, taken_, delivered_, deliveries_.
+    mutable std::mutex mutex_;
+    std::vector<int16_t> ring_;
+    uint64_t taken_ = 0;      // the oldest sample held, counted from the stream's start
+    uint64_t delivered_ = 0;  // one past the newest
+    std::deque<Delivery> deliveries_;
+    std::atomic<uint32_t> rate_hz_{0};
+    std::atomic<uint32_t> center_hz_{0};
+    uint32_t buf_len_ = 0;
     std::atomic<bool> streaming_{false};
     // Set when rtlsdr_read_async returns an error (USB glitch / surprise
     // removal). close() then abandons the handle instead of issuing more USB

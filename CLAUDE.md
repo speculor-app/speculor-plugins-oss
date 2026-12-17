@@ -90,6 +90,7 @@ Four tiers, each registered per plugin so a failure names the plugin:
 | `behaviour.<plugin>_model` | `subsense_bgs_runner.cpp` | SuBSENSE's texture pattern, four-channel frames, a fixed clip's masks the same on every platform |
 | `behaviour.<plugin>_gpu` | `subsense_bgs_gpu_runner.cpp`, `display_gpu_harness.cpp` | SuBSENSE on the GPU: four-channel frames, 16-bit frames refused; SKIPs without a Vulkan device |
 | `nohardware.<plugin>` | `sdr_nohardware_runner.cpp` | SDR sources — no-device paths |
+| `stream.<plugin>` | `rtl_sdr_stream_runner.cpp`, `fake_rtlsdr.cpp` | rtl_sdr and nesdr streaming from a stand-in librtlsdr: the receiver opened, a block's levels, time, tuning, gain and sequence, what a node that falls behind loses |
 | `models.<plugin>` | `nesdr_models_runner.cpp` | nesdr's per-model capability gating |
 | `display.<plugin>` | `adsb_display_runner.cpp` | waypoint round-trip, hostile inputs |
 | `display.<plugin>_view` | `adsb_display_view_runner.cpp` | where the map looks and what it draws there: zoom and radius, presses, drags and clicks, rings, tiles, the list |

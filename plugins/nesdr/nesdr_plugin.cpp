@@ -134,6 +134,7 @@ struct NesdrState {
     // R820T2 and an E4000 snap to different steps).
     int gains[64];
     int gain_count = 0;
+    int gain_step = 0;  // the manual gain the tuner last took, tenths of a dB
 
     // What the hardware reported it actually did, stamped into the I/Q
     // metadata. The tuner snaps to what its PLL can synthesise, so the request
@@ -147,6 +148,10 @@ struct NesdrState {
 
     std::vector<int16_t> batch_buffer;
     uint64_t sample_count = 0;
+    uint64_t sequence = 0;   // the last block's
+    uint64_t lost_told = 0;  // samples lost to a pipeline that fell behind, as last told
+    int64_t told_ns = 0;
+    bool told = false;
     bool streaming = false;
 };
 
@@ -348,7 +353,7 @@ static void apply_manual_gain(NesdrState* s, float gain_db)
         }
         target = best;
     }
-    s->device->set_tuner_gain(target);
+    if (s->device->set_tuner_gain(target)) s->gain_step = target;
 }
 
 // Apply the AGC/manual gain configuration. When enabling AGC, the tuner's
@@ -725,6 +730,9 @@ static int start(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
     s->sample_count = 0;
+    s->sequence = 0;
+    s->lost_told = 0;
+    s->told = false;
     s->warned_freq = 0;
 
     if (s->device_idx == 0) {
@@ -747,7 +755,7 @@ static int start(SpcPluginInstance* inst)
     }
 
     uint32_t hw_index = g_registry.device_indices[s->device_idx];
-    s->device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log);
+    s->device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
     if (!s->device->open(hw_index)) {
         s->device.reset();
         return -1;
@@ -826,6 +834,22 @@ static void request_stop(SpcPluginInstance* inst)
 // ── process ─────────────────────────────────────────────────────────
 
 static constexpr uint32_t BATCH_SIZE = 4096;
+static constexpr int64_t TELL_LOST_EVERY_NS = 5'000'000'000;
+
+// Says, at most every few seconds, how many samples a pipeline that fell
+// behind lost.
+static void tell_lost(NesdrState* s)
+{
+    const uint64_t lost = s->device->dropped_samples();
+    if (lost == s->lost_told) return;
+    const int64_t now = spc::clock::now_mono_ns(s->host);
+    if (s->told && now - s->told_ns < TELL_LOST_EVERY_NS) return;
+    SPC_LOG_WARN(&s->host.cached_log, "NESDR: the pipeline fell behind, and %llu samples were lost",
+                 static_cast<unsigned long long>(lost - s->lost_told));
+    s->lost_told = lost;
+    s->told_ns = now;
+    s->told = true;
+}
 
 static int process(SpcPluginInstance* inst, SpcStep* step)
 {
@@ -839,7 +863,9 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
         return 0;
     }
 
-    uint32_t batch = s->device->read_iq(s->batch_buffer.data(), BATCH_SIZE);
+    tell_lost(s);
+    spc::rtlsdr::RtlSdrDevice::Taken taken;
+    uint32_t batch = s->device->read_iq(s->batch_buffer.data(), BATCH_SIZE, &taken);
     if (batch == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return 0;
@@ -850,18 +876,17 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     std::memcpy(out->data, s->batch_buffer.data(),
                 static_cast<size_t>(batch) * 4);
 
-    auto ts = spc::clock::now_utc_ns(s->host);
-
+    const double rate = taken.rate_hz;
     spc::sdr::set_iq_metadata(
         *out,
-        s->actual_sample_rate,
-        s->actual_center_freq,
-        s->actual_sample_rate,  // bandwidth ~ sample rate for an RTL2832U
-        s->agc_enabled ? 0.0 : static_cast<double>(s->gain_db),
+        rate,
+        static_cast<double>(taken.center_hz),
+        s->bandwidth > 0 ? std::min(rate, static_cast<double>(s->bandwidth)) : rate,
+        s->agc_enabled ? SPC_UNSET_GAIN : s->gain_step / 10.0,
         s->agc_enabled != 0,
         8,  // RTL2832U native bit depth
-        s->sample_count / BATCH_SIZE,
-        ts
+        ++s->sequence,
+        taken.first_utc_ns
     );
 
     outputs[0].type = SPC_DATA_SIGNAL;

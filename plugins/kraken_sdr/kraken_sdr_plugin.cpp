@@ -928,13 +928,13 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
 
             // strided rail scan: every 16th sample (I and Q), ~4k checks per
             // 65536-sample block — statistically ample, cost negligible.
-            // 8-bit rails after the (x-128)*256 conversion are -32768 / 32512.
+            // 8-bit rails, levels 0 and 255, are -32640 / 32640 as converted.
             if (!s->cal_gain_active) {
                 const auto* iq = reinterpret_cast<const int16_t*>(out->data);
                 uint32_t hits = 0;
                 for (uint32_t i = 0; i < BATCH_SIZE; i += 16) {
                     const int16_t vi = iq[i * 2], vq = iq[i * 2 + 1];
-                    if (vi == -32768 || vi == 32512 || vq == -32768 || vq == 32512)
+                    if (vi == -32640 || vi == 32640 || vq == -32640 || vq == 32640)
                         ++hits;
                 }
                 s->rail_hits[k] += hits;
