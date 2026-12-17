@@ -162,6 +162,7 @@ private:
 
 struct Frame {
     int w = 0, h = 0;
+    uint64_t sequence = 0;
     std::vector<uint8_t> rgb;
 
     const uint8_t* at(int x, int y) const { return &rgb[(static_cast<size_t>(y) * w + x) * 3]; }
@@ -296,6 +297,7 @@ public:
         if (out) {
             out->w = static_cast<int>(f->width);
             out->h = static_cast<int>(f->height);
+            out->sequence = f->sequence;
             out->rgb.resize(static_cast<size_t>(f->width) * f->height * 3);
             for (uint32_t y = 0; y < f->height; ++y)
                 std::memcpy(&out->rgb[static_cast<size_t>(y) * f->width * 3], f->data + static_cast<size_t>(y) * f->stride,
@@ -357,6 +359,19 @@ void an_empty_table_clears_the_map(const std::string& path)
     const int x0 = kMapW / 2 - 15, y0 = kH / 2 - 15, x1 = kMapW / 2 + 15, y1 = kH / 2 + 15;
     check(!some.same(none, x0, y0, x1, y1), "an aircraft shows at the map's centre");
     check(after.same(none, x0, y0, x1, y1), "an empty table takes it off the map");
+}
+
+// 0 is unset, and the engine numbers such a frame itself, from 1
+void its_frames_are_numbered_from_one(const std::string& path)
+{
+    std::printf("the frames' numbers\n");
+    Table table;
+    Node n;
+    if (!n.open(path, {}, &table)) return check(false, "opens");
+    Frame first, second;
+    n.step(nullptr, nullptr, nullptr, &first);
+    n.step(nullptr, nullptr, nullptr, &second);
+    check(first.sequence == 1 && second.sequence == 2, "its frames are numbered from 1");
 }
 
 void radius_stays_open_in_auto_view(const std::string& path)
@@ -734,6 +749,7 @@ int main(int argc, char** argv)
 #endif
 
     an_empty_table_clears_the_map(path);
+    its_frames_are_numbered_from_one(path);
     radius_stays_open_in_auto_view(path);
     zoom_and_radius_on_the_sphere(path);
     the_view_is_given_once_at_start(path);
