@@ -20,7 +20,7 @@ layout(push_constant) uniform PushConstants {
     uint frame_number;      // low 31 bits = frame counter, bit 31 = has_mask
     int has_mask;
     int width4;             // ceil(width/4)
-    int pad0;
+    int pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
 } pc;
 
 // binding 0: input frame (packed bytes as uint32)
@@ -155,7 +155,7 @@ void main()
         {
             int ix = clamp(tile_ox + dx, 0, pc.width - 1);
             int iy = clamp(tile_oy + dy, 0, pc.height - 1);
-            int byte_off = (iy * pc.width + ix) * pc.num_channels;
+            int byte_off = (iy * pc.width + ix) * pc.pixel_bytes;
             s_luma[dy][dx] = compute_luma_at(byte_off);
         }
     }
@@ -201,7 +201,7 @@ void main()
     }
 
     // read current pixel color channels
-    int base = pixel * pc.num_channels;
+    int base = pixel * pc.pixel_bytes;
     uint cur_color[3];
     for (int c = 0; c < pc.num_channels; c++)
         cur_color[c] = read_input_byte(base + c);

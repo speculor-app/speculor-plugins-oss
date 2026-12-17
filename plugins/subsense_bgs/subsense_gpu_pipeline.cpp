@@ -77,11 +77,11 @@ bool SubsenseGpuPipeline::init(VulkanContext& ctx)
 }
 
 bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t height,
-                                   int num_channels, int bg_samples,
+                                   int num_channels, int pixel_bytes, int bg_samples,
                                    SpcGpuPass* pass)
 {
-    if (width == width_ && height == height_ &&
-        num_channels == num_channels_ && bg_samples == bg_samples_)
+    if (width == width_ && height == height_ && num_channels == num_channels_ &&
+        pixel_bytes == pixel_bytes_ && bg_samples == bg_samples_)
         return true;
 
     // wait for any in-flight work
@@ -96,6 +96,7 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
     width_ = width;
     height_ = height;
     num_channels_ = num_channels;
+    pixel_bytes_ = pixel_bytes;
     bg_samples_ = bg_samples;
     model_initialized_ = false;
     mask_upload_needed_ = true;  // mask buffer realloc'd → re-upload on next record
@@ -105,7 +106,7 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
     auto pixels = static_cast<VkDeviceSize>(width) * height;
 
     // compute buffer sizes
-    frame_bytes_ = ((pixels * num_channels + 3) / 4) * 4;
+    frame_bytes_ = ((pixels * pixel_bytes + 3) / 4) * 4;
     mask_bytes_ = ((pixels + 3) / 4) * 4;
     bg_color_bytes_ = ((static_cast<VkDeviceSize>(bg_samples) * pixels * num_channels + 3) / 4) * 4;
     // bg_descs: bg_samples * pixels uint16 values, packed as uint32

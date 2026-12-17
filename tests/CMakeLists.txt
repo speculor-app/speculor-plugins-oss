@@ -73,6 +73,29 @@ if(_bgs)
     message(STATUS "[tests] behaviour registered for: ${_bgs}")
 endif()
 
+# ── subsense_bgs: its descriptor, its frame formats, its masks everywhere ─
+if(TARGET subsense_bgs)
+    spc_add_plugin_test(spc_subsense_bgs_tests
+        SOURCES subsense_bgs_runner.cpp
+        PLUGINS subsense_bgs
+    )
+    add_test(NAME behaviour.subsense_bgs_model
+             COMMAND spc_subsense_bgs_tests $<TARGET_FILE:subsense_bgs>)
+    set_tests_properties(behaviour.subsense_bgs_model PROPERTIES TIMEOUT 120)
+endif()
+
+# SKIPs (exit 0) without a Vulkan device.
+if(TARGET subsense_bgs AND SPC_VULKAN_FOUND)
+    spc_add_plugin_test(spc_subsense_bgs_gpu_tests
+        SOURCES subsense_bgs_gpu_runner.cpp display_gpu_harness.cpp
+        PLUGINS subsense_bgs
+    )
+    spc_enable_gpu(spc_subsense_bgs_gpu_tests)
+    add_test(NAME behaviour.subsense_bgs_gpu
+             COMMAND spc_subsense_bgs_gpu_tests $<TARGET_FILE:subsense_bgs>)
+    set_tests_properties(behaviour.subsense_bgs_gpu PROPERTIES TIMEOUT 120)
+endif()
+
 # ── no-hardware paths: SDR sources ───────────────────────────────────
 # CI has no radio, but the paths worth covering do not need one: scanning with
 # nothing attached, starting with no device selected, and the shutdown sequence

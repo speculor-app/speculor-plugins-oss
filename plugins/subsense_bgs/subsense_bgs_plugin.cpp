@@ -384,11 +384,10 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
 #ifdef SPC_HAS_VULKAN
 // Acquire the engine-owned K-deep INPUT upload ring slot for this frame and
 // memcpy the CPU frame into its staging. Only used when the upstream input is
-// NOT already GPU-resident (gpu_input == NULL). SuBSENSE is 8-bit only (1
-// byte/channel). Returns false if the host has no edge-ring service or the
-// allocation failed (caller demotes to CPU).
+// NOT already GPU-resident (gpu_input == NULL). Returns false if the host has
+// no edge-ring service or the allocation failed (caller demotes to CPU).
 static bool acquire_input_upload(SubsenseBgsState* s, SpcGpuPass* pass,
-                                 const SpcFrame* in_frame, int num_channels,
+                                 const SpcFrame* in_frame, int pixel_bytes,
                                  VkBuffer& in_device, VkBuffer& in_staging)
 {
     in_device = VK_NULL_HANDLE;
@@ -396,7 +395,7 @@ static bool acquire_input_upload(SubsenseBgsState* s, SpcGpuPass* pass,
     if (!pass) return false;
     const uint32_t w = static_cast<uint32_t>(in_frame->width);
     const uint32_t h = static_cast<uint32_t>(in_frame->height);
-    const int row_bytes = static_cast<int>(w) * num_channels;
+    const int row_bytes = static_cast<int>(w) * pixel_bytes;
     // device + staging are sized input_device_size() (the padded frame_bytes_
     // the pipeline's cmd_upload_input copies); only the real row_bytes*h bytes
     // are memcpy'd in. Sizing staging at the unpadded frame size would overrun
@@ -429,8 +428,14 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     const Params p = s->params.snapshot();  // one consistent view per frame
 
     const SpcFrame* in_frame = step->inputs[0].frame;
-    int cv_type = spc::cv_type_for_format(in_frame->format);
-    if (cv_type < 0) return -1;
+    int num_channels = 0, pixel_bytes = 0;
+    switch (in_frame->format) {
+    case SPC_PIXEL_FORMAT_GRAY8:  num_channels = 1; pixel_bytes = 1; break;
+    case SPC_PIXEL_FORMAT_RGB24:
+    case SPC_PIXEL_FORMAT_BGR24:  num_channels = 3; pixel_bytes = 3; break;
+    case SPC_PIXEL_FORMAT_RGBA32: num_channels = 3; pixel_bytes = 4; break;
+    default: return -1;
+    }
 
     if (step->input_count > 1 && step->inputs[1].type == SPC_DATA_FRAME && step->inputs[1].frame) {
         if (cache_detect_mask(s, step->inputs[1].frame))
@@ -441,15 +446,7 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     auto h = static_cast<uint32_t>(in_frame->height);
     const bool use_mask = mask_usable(s, w, h);
 
-    int num_channels = 1;
-    switch (in_frame->format) {
-    case SPC_PIXEL_FORMAT_RGB24:
-    case SPC_PIXEL_FORMAT_BGR24: num_channels = 3; break;
-    case SPC_PIXEL_FORMAT_GRAY8:
-    default:                     num_channels = 1; break;
-    }
-
-    if (!s->gpu_pipeline->prepare(*s->gpu_ctx, w, h, num_channels, p.bg_samples,
+    if (!s->gpu_pipeline->prepare(*s->gpu_ctx, w, h, num_channels, pixel_bytes, p.bg_samples,
                                   pass))
         return -1;
 
@@ -473,6 +470,7 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     pc.sequence = s->gpu_frame_counter++;
     pc.has_mask = use_mask ? 1 : 0;
     pc.width4 = (static_cast<int32_t>(w) + 3) / 4;
+    pc.pixel_bytes = pixel_bytes;
 
     auto cmd = static_cast<VkCommandBuffer>(pass->cmd_buffer_handle);
     if (!cmd) return -1;
@@ -500,7 +498,7 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     // GPU-resident input → device-to-device, no upload ring.
     VkBuffer in_device = VK_NULL_HANDLE, in_staging = VK_NULL_HANDLE;
     if (gpu_input_buf == VK_NULL_HANDLE &&
-        !acquire_input_upload(s, pass, in_frame, num_channels, in_device, in_staging)) {
+        !acquire_input_upload(s, pass, in_frame, pixel_bytes, in_device, in_staging)) {
         s->host.release_frame(out);
         return -1;
     }

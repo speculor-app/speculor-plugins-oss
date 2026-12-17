@@ -24,7 +24,7 @@ struct SubsensePushConstants
     uint32_t sequence;          // frame counter
     int32_t has_mask;           // 1 if detection mask is provided
     int32_t width4;             // ceil(width/4)
-    int32_t pad0;
+    int32_t pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
 };
 
 // manages Vulkan compute pipelines and GPU buffers for SuBSENSE BGS
@@ -44,7 +44,7 @@ public:
     // From record_gpu pass the node's SpcGpuPass: what a resize replaces is
     // then freed once no frame in flight uses it.
     bool prepare(VulkanContext& ctx, uint32_t width, uint32_t height,
-                 int num_channels, int bg_samples,
+                 int num_channels, int pixel_bytes, int bg_samples,
                  SpcGpuPass* pass = nullptr);
 
     // Engine-driven coalesced-submit init pass (first frame — fills background
@@ -151,6 +151,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     int num_channels_ = 0;
+    int pixel_bytes_ = 0;
     int bg_samples_ = 0;
     VkDeviceSize frame_bytes_ = 0;      // input frame size (aligned)
     VkDeviceSize mask_bytes_ = 0;       // detection mask / output mask

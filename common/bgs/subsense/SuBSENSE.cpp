@@ -24,6 +24,25 @@
 
 static const uint8_t ZERO_UC{0};
 
+namespace
+{
+    // mt19937's output is fixed by the standard, its distributions are each
+    // library's own: drawn this way, the masks are the same on every platform
+    uint32_t draw_below(std::mt19937& _rng, uint32_t _n)
+    {
+        return static_cast<uint32_t>((static_cast<uint64_t>(_rng()) * _n) >> 32);
+    }
+
+    float draw_unit(std::mt19937& _rng)
+    {
+        return static_cast<float>(_rng() >> 8) * 0x1p-24f;
+    }
+
+    constexpr int NEIGHBOURS[8][2] = {
+        {-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, -1}, {1, 0}, {1, 1},
+    };
+}
+
 namespace spclib::bgs
 {
     SuBSENSE::SuBSENSE(SuBSENSEParams _params, size_t /*_num_processes_parallel*/)
@@ -113,7 +132,7 @@ namespace spclib::bgs
         }
 
         // initialize all N samples from the first frame with spatial jitter
-        std::uniform_int_distribution<int> jitter_dist(-2, 2);
+        const auto jitter = [&] { return static_cast<int>(draw_below(m_rng, 5)) - 2; };
 
         for (int s = 0; s < N; ++s)
         {
@@ -124,8 +143,8 @@ namespace spclib::bgs
                     size_t pixel_idx = static_cast<size_t>(y) * m_width + x;
 
                     // jittered sample position for diversity
-                    int jy = std::clamp(y + jitter_dist(m_rng), 0, m_height - 1);
-                    int jx = std::clamp(x + jitter_dist(m_rng), 0, m_width - 1);
+                    int jy = std::clamp(y + jitter(), 0, m_height - 1);
+                    int jx = std::clamp(x + jitter(), 0, m_width - 1);
 
                     const size_t j_idx = static_cast<size_t>(jy) * m_width + jx;
 
@@ -191,10 +210,6 @@ namespace spclib::bgs
         int N = m_params.bg_samples;
         int req_matches = m_params.required_matches;
 
-        std::uniform_int_distribution<int> sample_dist(0, N - 1);
-        std::uniform_int_distribution<int> neighbor_dist(-1, 1);
-        std::uniform_real_distribution<float> prob_dist(0.0f, 1.0f);
-
         for (int y = 0; y < m_height; ++y)
         {
             for (int x = 0; x < m_width; ++x)
@@ -238,20 +253,21 @@ namespace spclib::bgs
                 if (is_bg)
                 {
                     float lr = m_learning_rates[idx];
-                    if (prob_dist(m_rng) < lr)
+                    if (draw_unit(m_rng) < lr)
                     {
-                        int replace_idx = sample_dist(m_rng);
+                        int replace_idx = static_cast<int>(draw_below(m_rng, static_cast<uint32_t>(N)));
                         m_bg_colors[replace_idx * np + idx] = pixel;
                         m_bg_descs[replace_idx * np + idx] = curr_desc;
                     }
 
                     // propagate to random neighbor (spatial consistency)
-                    if (prob_dist(m_rng) < lr)
+                    if (draw_unit(m_rng) < lr)
                     {
-                        int ny = std::clamp(y + neighbor_dist(m_rng), 0, m_height - 1);
-                        int nx = std::clamp(x + neighbor_dist(m_rng), 0, m_width - 1);
+                        const int* n = NEIGHBOURS[draw_below(m_rng, 8)];
+                        int ny = std::clamp(y + n[0], 0, m_height - 1);
+                        int nx = std::clamp(x + n[1], 0, m_width - 1);
                         size_t n_idx = static_cast<size_t>(ny) * m_width + nx;
-                        int replace_idx = sample_dist(m_rng);
+                        int replace_idx = static_cast<int>(draw_below(m_rng, static_cast<uint32_t>(N)));
                         m_bg_colors[replace_idx * np + n_idx] = pixel;
                         m_bg_descs[replace_idx * np + n_idx] = curr_desc;
                     }
@@ -266,10 +282,6 @@ namespace spclib::bgs
         size_t np = static_cast<size_t>(m_width) * m_height;
         int N = m_params.bg_samples;
         int req_matches = m_params.required_matches;
-
-        std::uniform_int_distribution<int> sample_dist(0, N - 1);
-        std::uniform_int_distribution<int> neighbor_dist(-1, 1);
-        std::uniform_real_distribution<float> prob_dist(0.0f, 1.0f);
 
         for (int y = 0; y < m_height; ++y)
         {
@@ -324,9 +336,9 @@ namespace spclib::bgs
                 if (is_bg)
                 {
                     float lr = m_learning_rates[idx];
-                    if (prob_dist(m_rng) < lr)
+                    if (draw_unit(m_rng) < lr)
                     {
-                        int replace_s = sample_dist(m_rng);
+                        int replace_s = static_cast<int>(draw_below(m_rng, static_cast<uint32_t>(N)));
                         size_t color_base = (replace_s * np + idx) * 3;
                         size_t desc_base = (replace_s * np + idx) * 3;
                         m_bg_colors[color_base + 0] = pixel[0];
@@ -338,12 +350,13 @@ namespace spclib::bgs
                     }
 
                     // spatial propagation
-                    if (prob_dist(m_rng) < lr)
+                    if (draw_unit(m_rng) < lr)
                     {
-                        int ny = std::clamp(y + neighbor_dist(m_rng), 0, m_height - 1);
-                        int nx = std::clamp(x + neighbor_dist(m_rng), 0, m_width - 1);
+                        const int* n = NEIGHBOURS[draw_below(m_rng, 8)];
+                        int ny = std::clamp(y + n[0], 0, m_height - 1);
+                        int nx = std::clamp(x + n[1], 0, m_width - 1);
                         size_t n_idx = static_cast<size_t>(ny) * m_width + nx;
-                        int replace_s = sample_dist(m_rng);
+                        int replace_s = static_cast<int>(draw_below(m_rng, static_cast<uint32_t>(N)));
                         size_t n_color_base = (replace_s * np + n_idx) * 3;
                         size_t n_desc_base = (replace_s * np + n_idx) * 3;
                         m_bg_colors[n_color_base + 0] = pixel[0];
