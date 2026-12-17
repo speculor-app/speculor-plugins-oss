@@ -722,7 +722,7 @@ struct MapDisplayState
     // tracked maximum distance — worker-owned (written in process)
     double max_range_km = 0.0;
 
-    uint64_t sequence = 0;
+    uint64_t sequence = 1;
 
     // when true, compute_view uses center_lat/lon/zoom directly
     // (set by ui_input, cleared when user changes view_mode via parameter panel)

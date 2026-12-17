@@ -482,7 +482,7 @@ static int start(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
     const Params p = s->params.snapshot();
-    s->sequence = 0;
+    s->sequence = 1;
     s->trail_history.trails.clear();
     s->trail_history.max_length = p.trail_length;
     s->cached_aircraft.clear();
