@@ -5,6 +5,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <utility>
@@ -71,6 +72,15 @@ inline double haversine_km(double lat1, double lon1, double lat2, double lon2)
              * std::cos(lat2 * std::numbers::pi / 180.0)
              * std::sin(dlon / 2) * std::sin(dlon / 2);
     return R * 2.0 * std::atan2(std::sqrt(a), std::sqrt(1.0 - a));
+}
+
+// the equator of the sphere haversine_km measures on, so the map's scale agrees with its distances
+inline constexpr double k_equator_km = 2.0 * std::numbers::pi * 6371.0;
+
+inline double pixels_per_km(double lat, double zoom)
+{
+    return std::exp2(zoom) * k_tile_size
+         / (k_equator_km * std::max(std::cos(lat * std::numbers::pi / 180.0), 1e-6));
 }
 
 // destination point given origin lat/lon, bearing (deg from N, CW), distance (km).

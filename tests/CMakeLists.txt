@@ -129,6 +129,16 @@ if(TARGET adsb_display)
              COMMAND spc_adsb_display_tests $<TARGET_FILE:adsb_display>)
     set_tests_properties(display.adsb_display PROPERTIES TIMEOUT 120)
     message(STATUS "[tests] display registered for: adsb_display")
+
+    # Where the map looks and what it draws there: the view's zoom and
+    # radius, presses, drags and clicks, rings, tiles, the list.
+    spc_add_plugin_test(spc_adsb_display_view_tests
+        SOURCES adsb_display_view_runner.cpp
+        PLUGINS adsb_display
+    )
+    add_test(NAME display.adsb_display_view
+             COMMAND spc_adsb_display_view_tests $<TARGET_FILE:adsb_display>)
+    set_tests_properties(display.adsb_display_view PROPERTIES TIMEOUT 120)
 endif()
 
 # ── adsb_display draws the same map on the GPU as on the CPU ──────────

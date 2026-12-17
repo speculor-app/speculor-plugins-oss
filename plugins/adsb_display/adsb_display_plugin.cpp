@@ -103,7 +103,8 @@ SPC_PLUGIN_DESCRIPTOR(
         .float_param("zoom", "Zoom", 2.0f, 18.0f, 6.0f, 0.1f, "View")
             .param_help("Map zoom level (higher = more detail, smaller area)")
         .float_param("radius", "Radius (km)", 1.0f, 5000.0f, 50.0f, 1.0f, "View")
-            .param_help("Display radius in kilometers for range ring calculation")
+            .param_help("How far the map reaches from its centre to its nearer edge. It follows Zoom; "
+                        "in Auto view the map shows at least this much")
         .int_param("width", "Width", 320, 3840, 1200, 10, "View")
             .param_help("Output frame width in pixels")
         .int_param("height", "Height", 240, 2160, 800, 10, "View")
@@ -240,6 +241,11 @@ static void destroy_instance(SpcPluginInstance* inst)
 
 // ── parameters ─────────────────────────────────────────────────────────
 
+static int map_width(const Params& p)
+{
+    return p.show_list ? p.width - std::clamp(p.list_width, 200, p.width / 2) : p.width;
+}
+
 // The user pans and zooms on the map itself, and zoom and radius each rewrite
 // the other: give the host what the view has become, so it is shown and saved.
 static void push_view(MapDisplayState* s)
@@ -253,10 +259,12 @@ static void push_view(MapDisplayState* s)
     const double lon = s->center_lon.load(std::memory_order_relaxed);
     const float zoom = s->zoom.load(std::memory_order_relaxed);
     const float radius = s->radius.load(std::memory_order_relaxed);
-    if (lat != s->pushed_lat) { s->host.set_float64(k_lat, lat); s->pushed_lat = lat; }
-    if (lon != s->pushed_lon) { s->host.set_float64(k_lon, lon); s->pushed_lon = lon; }
-    if (zoom != s->pushed_zoom) { s->host.set_float(k_zoom, zoom); s->pushed_zoom = zoom; }
-    if (radius != s->pushed_radius) { s->host.set_float(k_radius, radius); s->pushed_radius = radius; }
+    const bool all = !s->view_pushed;
+    s->view_pushed = true;
+    if (all || lat != s->pushed_lat) { s->host.set_float64(k_lat, lat); s->pushed_lat = lat; }
+    if (all || lon != s->pushed_lon) { s->host.set_float64(k_lon, lon); s->pushed_lon = lon; }
+    if (all || zoom != s->pushed_zoom) { s->host.set_float(k_zoom, zoom); s->pushed_zoom = zoom; }
+    if (all || radius != s->pushed_radius) { s->host.set_float(k_radius, radius); s->pushed_radius = radius; }
 }
 
 static int set_parameter(SpcPluginInstance* inst, const char* name,
@@ -287,16 +295,14 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
         s->zoom.store(value->float_val.value, std::memory_order_relaxed);
         s->interactive_view.store(false, std::memory_order_relaxed);
         const Params p = s->params.snapshot();
-        sync_radius_from_zoom(s, p.height);
-        push_view(s);
+        sync_radius_from_zoom(s, map_width(p), p.height);
         return 0;
     }
     if (std::strcmp(name, "radius") == 0 && value->type == SPC_PARAM_FLOAT) {
         s->radius.store(value->float_val.value, std::memory_order_relaxed);
         s->interactive_view.store(false, std::memory_order_relaxed);
         const Params p = s->params.snapshot();
-        sync_zoom_from_radius(s, p.width, p.height);
-        push_view(s);
+        sync_zoom_from_radius(s, map_width(p), p.height);
         return 0;
     }
 
@@ -361,11 +367,11 @@ static void param_rules(const SpcValue* values, uint32_t* states)
 {
     spc::ParamRules r(info(), values, states);
 
+    // radius stays open: Auto view shows at least that much
     const bool auto_view = r.choice("view_mode") == 0;
     r.disable("center_lat", auto_view);
     r.disable("center_lon", auto_view);
     r.disable("zoom", auto_view);
-    r.disable("radius", auto_view);
 
     r.disable("custom_server", r.choice("map_style") != MAP_STYLE_CUSTOM);
     r.disable("trail_length", !r.on("show_trails"));
@@ -446,7 +452,7 @@ SPC_PLUGIN_LIST_HANDLER(MapDisplayState, set_list_rows_impl)
 // A new instance, or a loaded project, is told zoom and radius together, each
 // undoing the other as it is applied. Zoom is the one the map is drawn from, so
 // it is the one kept, and the radius follows from it at the frame size that
-// arrived in the same call.
+// arrived in the same call. The host hears the view once, as it ends up.
 static void params_changed(SpcPluginInstance* inst, const SpcValue* values, uint64_t changed)
 {
     static const uint32_t k_zoom = spc::param_index(info(), "zoom");
@@ -454,11 +460,19 @@ static void params_changed(SpcPluginInstance* inst, const SpcValue* values, uint
 
     spc::params_by_name<info, set_parameter, set_list_rows>(inst, values, changed);
 
-    const uint64_t both = (uint64_t{1} << k_zoom) | (uint64_t{1} << k_radius);
-    if ((changed & both) != both) return;
     auto* s = state(inst);
-    s->zoom.store(values[k_zoom].f, std::memory_order_relaxed);
-    sync_radius_from_zoom(s, s->params.snapshot().height);
+    const uint64_t both = (uint64_t{1} << k_zoom) | (uint64_t{1} << k_radius);
+    if ((changed & both) == both) {
+        // the one the map is drawn from wins: Auto view's least radius, Manual view's zoom
+        const Params p = s->params.snapshot();
+        if (s->view_mode.load(std::memory_order_relaxed) == 0) {
+            s->radius.store(values[k_radius].f, std::memory_order_relaxed);
+            sync_zoom_from_radius(s, map_width(p), p.height);
+        } else {
+            s->zoom.store(values[k_zoom].f, std::memory_order_relaxed);
+            sync_radius_from_zoom(s, map_width(p), p.height);
+        }
+    }
     push_view(s);
 }
 
@@ -476,6 +490,7 @@ static int start(SpcPluginInstance* inst)
     // initialize aircraft list and tooltip state
     s->flag_cache.load();
     s->first_seen.clear();
+    s->last_heard.clear();
     s->list_state = {};
     s->info_panel_icao.store(0, std::memory_order_relaxed);
     s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
@@ -564,6 +579,7 @@ static int stop(SpcPluginInstance* inst)
     s->photo_queue.stop();
     s->flag_cache.clear();
     s->first_seen.clear();
+    s->last_heard.clear();
     s->screen_pos[0].clear();
     s->screen_pos[1].clear();
     s->list.clear();
@@ -585,9 +601,9 @@ SPC_PLUGIN_UI_INPUT(MapDisplayState, handle_event)
 // ── process ────────────────────────────────────────────────────────────
 
 
-// compute center lat/lon and zoom level from view mode, GPS input, and aircraft
+// compute center lat/lon and zoom level from view mode, GPS input, and the aircraft on show
 static void compute_view(const MapDisplayState* s,
-                         const std::vector<AircraftView>& aircraft,
+                         const std::vector<AircraftView>& shown,
                          bool has_gps, double gps_lat, double gps_lon,
                          int w, int h,
                          double& clat, double& clon, double& zoom)
@@ -596,62 +612,42 @@ static void compute_view(const MapDisplayState* s,
     clon = s->center_lon.load(std::memory_order_relaxed);
     zoom = s->zoom.load(std::memory_order_relaxed);
 
-    // interactive pan/zoom: use center_lat/lon/zoom directly
-    if (s->interactive_view.load(std::memory_order_relaxed))
-        return;
-
-    // determine center: GPS overrides manual center when available
-    if (has_gps) {
-        clat = gps_lat;
-        clon = gps_lon;
-    }
-
-    if (s->view_mode.load(std::memory_order_relaxed) == 1) {
-        // manual mode: use zoom parameter directly
-    } else {
-        // auto mode: center on GPS (or manual center), zoom to fit all aircraft
-        if (!aircraft.empty()) {
-            double min_lat = 90, max_lat = -90, min_lon = 180, max_lon = -180;
-            for (const auto& ac : aircraft) {
-                min_lat = std::min(min_lat, ac.lat);
-                max_lat = std::max(max_lat, ac.lat);
-                min_lon = std::min(min_lon, ac.lon);
-                max_lon = std::max(max_lon, ac.lon);
-            }
-
-            // if no GPS, also center on aircraft
-            if (!has_gps) {
-                clat = (min_lat + max_lat) / 2.0;
-                clon = (min_lon + max_lon) / 2.0;
-            }
-
-            if (aircraft.size() > 1) {
-                // when centered on GPS, span must include all aircraft relative to center
-                double span_lat, span_lon;
-                if (has_gps) {
-                    // ensure span covers from center to furthest aircraft in every direction
-                    double far_north = std::max(max_lat - clat, clat - min_lat);
-                    double far_east  = std::max(max_lon - clon, clon - min_lon);
-                    span_lat = far_north * 2.0 * 1.1;
-                    span_lon = far_east  * 2.0 * 1.1;
-                } else {
-                    span_lat = (max_lat - min_lat) * 1.1;
-                    span_lon = (max_lon - min_lon) * 1.1;
+    if (!s->interactive_view.load(std::memory_order_acquire)) {
+        // GPS overrides the stored center when available
+        if (has_gps) {
+            clat = gps_lat;
+            clon = gps_lon;
+        }
+        // Auto: fit the aircraft on show, but never closer than Radius
+        if (s->view_mode.load(std::memory_order_relaxed) == 0) {
+            const double radius = s->radius.load(std::memory_order_relaxed);
+            if (!shown.empty()) {
+                double west = 1e9, east = -1e9, north = 1e9, south = -1e9;
+                for (const auto& ac : shown) {
+                    const double x = lon_to_tile_x(ac.lon, 0.0), y = lat_to_tile_y(ac.lat, 0.0);
+                    west = std::min(west, x);
+                    east = std::max(east, x);
+                    north = std::min(north, y);
+                    south = std::max(south, y);
                 }
-                zoom = zoom_for_span(span_lat, span_lon, w, h);
+                if (!has_gps) {
+                    clat = tile_y_to_lat((north + south) / 2.0, 0.0);
+                    clon = tile_x_to_lon((west + east) / 2.0, 0.0);
+                }
+                zoom = zoom_for_radius(radius, clat, w, h);
+                if (shown.size() > 1) {
+                    const double x = lon_to_tile_x(clon, 0.0), y = lat_to_tile_y(clat, 0.0);
+                    const double span_x = 2.0 * std::max(east - x, x - west);
+                    const double span_y = 2.0 * std::max(south - y, y - north);
+                    zoom = std::min(zoom_for_span(span_x * 1.1, span_y * 1.1, w, h), zoom);
+                }
             } else {
-                // single aircraft: use radius parameter for zoom
-                double lat_span, lon_span;
-                radius_to_span(s->radius.load(std::memory_order_relaxed), clat, lat_span, lon_span);
-                zoom = zoom_for_span(lat_span, lon_span, w, h);
+                zoom = zoom_for_radius(radius, clat, w, h);
             }
-        } else {
-            // no aircraft yet: use radius parameter for initial zoom
-            double lat_span, lon_span;
-            radius_to_span(s->radius.load(std::memory_order_relaxed), clat, lat_span, lon_span);
-            zoom = zoom_for_span(lat_span, lon_span, w, h);
         }
     }
+    clat = std::clamp(clat, -85.0, 85.0);
+    zoom = std::clamp(zoom, 2.0, 18.0);
 }
 // Build the BackgroundKey from current rendering inputs. Quantizes
 // continuous floats so trivial FP noise doesn't invalidate the cache,
@@ -765,40 +761,31 @@ static void build_frame(MapDisplayState* s, const SpcStep* step, bool for_gpu)
     int h = s->cur.height;
 
     // compute map area width (shrink when list panel is shown)
-    int map_w = w;
-    int panel_w = 0;
-    if (s->cur.show_list) {
-        panel_w = std::clamp(s->cur.list_width, 200, w / 2);
-        map_w = w - panel_w;
-    }
+    const int map_w = map_width(s->cur);
+    const int panel_w = w - map_w;
     s->last_map_w.store(map_w, std::memory_order_relaxed);
 
     // parse enrichment metadata from RECORD input (port 1)
     parse_enrichment_record(s, inputs, input_count);
 
+    // a table that came empty takes every aircraft off the map
     auto fresh = read_aircraft_data(s, inputs, input_count);
-    bool new_aircraft_data = !fresh.empty();
+    const bool new_aircraft_data = fresh.has_value();
     if (new_aircraft_data)
-        s->cached_aircraft = std::move(fresh);
+        s->cached_aircraft = std::move(*fresh);
     auto& aircraft = s->cached_aircraft;
 
-    // update first-seen tracking
+    // an aircraft keeps the time it was first seen until it goes unheard for 5 minutes
     auto now = std::chrono::steady_clock::now();
     for (const auto& ac : aircraft) {
-        if (s->first_seen.find(ac.icao) == s->first_seen.end())
-            s->first_seen[ac.icao] = now;
+        s->first_seen.try_emplace(ac.icao, now);
+        s->last_heard[ac.icao] = now;
     }
-    // prune stale entries (aircraft gone for > 5 minutes)
-    for (auto it = s->first_seen.begin(); it != s->first_seen.end(); ) {
-        bool active = false;
-        for (const auto& ac : aircraft) {
-            if (ac.icao == it->first) { active = true; break; }
-        }
-        if (!active && (now - it->second) > std::chrono::minutes(5))
-            it = s->first_seen.erase(it);
-        else
-            ++it;
-    }
+    std::erase_if(s->last_heard, [&](const auto& heard) {
+        if (now - heard.second <= std::chrono::minutes(5)) return false;
+        s->first_seen.erase(heard.first);
+        return true;
+    });
 
     double gps_lat = 0.0, gps_lon = 0.0;
     if (read_gps_position(inputs, input_count, gps_lat, gps_lon)) {
@@ -810,8 +797,17 @@ static void build_frame(MapDisplayState* s, const SpcStep* step, bool for_gpu)
     gps_lat = s->cached_gps_lat;
     gps_lon = s->cached_gps_lon;
 
+    // Apply filters once, in a single place, so the view, the map and the list
+    // panel see the exact same subset (selection / hit-testing stay consistent).
+    std::vector<AircraftView> filtered;
+    filtered.reserve(aircraft.size());
+    for (const auto& ac : aircraft) {
+        if (passes_filter(ac, s->cur, gps_lat, gps_lon, has_gps))
+            filtered.push_back(ac);
+    }
+
     double clat, clon, zoom;
-    compute_view(s, aircraft, has_gps, gps_lat, gps_lon, map_w, h, clat, clon, zoom);
+    compute_view(s, filtered, has_gps, gps_lat, gps_lon, map_w, h, clat, clon, zoom);
 
     // compute visible tile range (using map_w, not full w)
     double center_tx = lon_to_tile_x(clon, zoom);
@@ -822,6 +818,8 @@ static void build_frame(MapDisplayState* s, const SpcStep* step, bool for_gpu)
 
     // publish view state for the event handler
     s->last_zoom.store(static_cast<float>(zoom), std::memory_order_relaxed);
+    s->last_center_lat.store(clat, std::memory_order_relaxed);
+    s->last_center_lon.store(clon, std::memory_order_relaxed);
     s->last_origin_tx.store(origin_tx, std::memory_order_relaxed);
     s->last_origin_ty.store(origin_ty, std::memory_order_relaxed);
 
@@ -940,15 +938,6 @@ static void build_frame(MapDisplayState* s, const SpcStep* step, bool for_gpu)
         s->trail_history.prune(active_icaos);
     }
 
-    // Apply filters once, in a single place, so the map and the list panel
-    // see the exact same subset (selection / hit-testing stay consistent).
-    std::vector<AircraftView> filtered;
-    filtered.reserve(aircraft.size());
-    for (const auto& ac : aircraft) {
-        if (passes_filter(ac, s->cur, gps_lat, gps_lon, has_gps))
-            filtered.push_back(ac);
-    }
-
     render_aircraft_layer(s, list, filtered, zoom, origin_tx, origin_ty, map_w, h);
 
     // dest-airport leader line — drawn live (not cached) because it
@@ -1041,29 +1030,29 @@ static void build_frame(MapDisplayState* s, const SpcStep* step, bool for_gpu)
         bool fit_clicked = s->map_buttons.take_click(1);
 
         if (gps_clicked && has_gps) {
+            hold_view(s);
             s->center_lat.store(gps_lat, std::memory_order_relaxed);
             s->center_lon.store(gps_lon, std::memory_order_relaxed);
-            s->interactive_view.store(true, std::memory_order_relaxed);
         }
+        // every aircraft on show with a tenth of their spread more on each side; one, as far as Radius reaches
         if (fit_clicked && !filtered.empty()) {
-            double mn_lat = 90, mx_lat = -90, mn_lon = 180, mx_lon = -180;
+            double west = 1e9, east = -1e9, north = 1e9, south = -1e9;
             for (const auto& ac : filtered) {
-                mn_lat = std::min(mn_lat, ac.lat);
-                mx_lat = std::max(mx_lat, ac.lat);
-                mn_lon = std::min(mn_lon, ac.lon);
-                mx_lon = std::max(mx_lon, ac.lon);
+                const double x = lon_to_tile_x(ac.lon, 0.0), y = lat_to_tile_y(ac.lat, 0.0);
+                west = std::min(west, x);
+                east = std::max(east, x);
+                north = std::min(north, y);
+                south = std::max(south, y);
             }
-            double lat_margin = (mx_lat - mn_lat) * 0.10;
-            double lon_margin = (mx_lon - mn_lon) * 0.10;
-            mn_lat -= lat_margin; mx_lat += lat_margin;
-            mn_lon -= lon_margin; mx_lon += lon_margin;
-            s->center_lat.store((mn_lat + mx_lat) / 2.0, std::memory_order_relaxed);
-            s->center_lon.store((mn_lon + mx_lon) / 2.0, std::memory_order_relaxed);
-            s->zoom.store(static_cast<float>(zoom_for_span(
-                mx_lat - mn_lat, mx_lon - mn_lon, map_w, h)),
-                std::memory_order_relaxed);
-            sync_radius_from_zoom(s, h);
-            s->interactive_view.store(true, std::memory_order_relaxed);
+            const double fit_lat = tile_y_to_lat((north + south) / 2.0, 0.0);
+            const double fit_zoom = filtered.size() == 1
+                ? zoom_for_radius(s->radius.load(std::memory_order_relaxed), fit_lat, map_w, h)
+                : zoom_for_span((east - west) * 1.2, (south - north) * 1.2, map_w, h);
+            hold_view(s);
+            s->center_lat.store(fit_lat, std::memory_order_relaxed);
+            s->center_lon.store(tile_x_to_lon((west + east) / 2.0, 0.0), std::memory_order_relaxed);
+            s->zoom.store(static_cast<float>(fit_zoom), std::memory_order_relaxed);
+            sync_radius_from_zoom(s, map_w, h);
         }
     }
 
