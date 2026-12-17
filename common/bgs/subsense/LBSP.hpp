@@ -44,8 +44,9 @@ namespace spclib::bgs
         static constexpr int OFFSETS[16][2] = {
             {-2, -1}, {-2,  1},                         // row -2
             {-1, -2}, {-1, -1}, {-1, 0}, {-1, 1}, {-1, 2}, // row -1
-            { 0, -2}, { 0, -1},           { 0, 1}, { 0, 2}, // row 0 (skip center)
+            { 0, -1},           { 0, 1},                // row 0 (skip center)
             { 1, -2}, { 1, -1}, { 1, 0}, { 1, 1}, { 1, 2}, // row +1
+            { 2, -1}, { 2,  1},                         // row +2
         };
         // note: only 16 positions used to produce a 16-bit descriptor
 

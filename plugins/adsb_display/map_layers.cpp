@@ -72,12 +72,16 @@ void render_range_rings(MapDisplayState* s, DrawList& list,
     const int cx = static_cast<int>(center_px.x), cy = static_cast<int>(center_px.y);
     const Point centre = px(cx, cy);
 
-    // 1 degree latitude ~= 110.574 km — derive pixels-per-km at the current lat/zoom
-    double one_km_deg = 1.0 / 110.574;
-    auto north_px = geo_to_pixel(gps_lat + one_km_deg, gps_lon,
-                                 zoom, origin_tx, origin_ty);
-    double px_per_km = std::abs(center_px.y - north_px.y);
+    double px_per_km = pixels_per_km(gps_lat, zoom);
     if (px_per_km < 0.1) return;
+
+    // rings closer than this many pixels go further apart, by 1-2-5 steps
+    constexpr double k_ring_spacing_px = 8.0;
+    for (const float factor : {2.0f, 2.5f, 2.0f}) {
+        if (interval_km * px_per_km >= k_ring_spacing_px) break;
+        interval_km *= factor;
+    }
+    while (interval_km * px_per_km < k_ring_spacing_px) interval_km *= 10.0f;
 
     double max_visible_px = std::sqrt(static_cast<double>(w * w + h * h));
     const TextStyle label_style = faded_label(s->cur.font, s->cur.range_ring_font_size, ring_scalar, opacity);
@@ -120,10 +124,7 @@ void render_max_range(MapDisplayState* s, DrawList& list,
     auto center_px = geo_to_pixel(gps_lat, gps_lon, zoom, origin_tx, origin_ty);
     const int cx = static_cast<int>(center_px.x), cy = static_cast<int>(center_px.y);
 
-    double one_km_deg = 1.0 / 110.574;
-    auto north_px = geo_to_pixel(gps_lat + one_km_deg, gps_lon,
-                                 zoom, origin_tx, origin_ty);
-    double px_per_km = std::abs(center_px.y - north_px.y);
+    double px_per_km = pixels_per_km(gps_lat, zoom);
     if (px_per_km < 0.1) return;
 
     int r_px = static_cast<int>(s->max_range_km * px_per_km);

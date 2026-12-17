@@ -6,20 +6,17 @@
 
 struct MapDisplayState;
 
-// compute zoom level that fits a given lat/lon span into a viewport of
-// size (w, h). Clamped to the plugin's zoom range [2, 18].
-double zoom_for_span(double lat_span, double lon_span, int w, int h);
+// spans in tiles at zoom 0; clamped to the plugin's zoom range [2, 18]
+double zoom_for_span(double span_x, double span_y, int w, int h);
 
-// convert a radius in km to approximate lat/lon spans at the given latitude.
-void radius_to_span(double radius_km, double lat_deg,
-                    double& lat_span, double& lon_span);
+// the zoom at which a circle of radius_km about latitude lat just fits a map (w, h); clamped to [2, 18]
+double zoom_for_radius(double radius_km, double lat, int w, int h);
 
-// recompute state radius from current zoom (keeps "Radius" param in sync
-// when the user zooms the map). Reads/writes the viewport atomics; h is
-// passed in since the canvas dimensions now live in Params (snapshot per
-// frame) and these helpers run on multiple threads (radius depends on h only).
-void sync_radius_from_zoom(MapDisplayState* s, int h);
+// the radius of the largest circle about latitude lat that a map (w, h) shows whole at zoom
+double radius_for_zoom(double zoom, double lat, int w, int h);
 
-// recompute state zoom from current radius (the inverse — used when the
-// user edits the "Radius" param directly).
-void sync_zoom_from_radius(MapDisplayState* s, int w, int h);
+void sync_radius_from_zoom(MapDisplayState* s, int map_w, int h);
+void sync_zoom_from_radius(MapDisplayState* s, int map_w, int h);
+
+// The view is moved by hand from here on, starting from the one on show.
+void hold_view(MapDisplayState* s);

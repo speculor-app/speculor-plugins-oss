@@ -112,7 +112,7 @@ Stop; Stop clears each dongle's own GPIO 0 as part of the guarded teardown).
   shifted delays and re-aligns.
 - **A sick channel degrades the array; it does not silence it.** Channel health is a
   delivery *rate*: below half the nominal sample rate over a 5 s window (with
-  ring-refused samples counted as delivered, so downstream backpressure is not
+  samples a full ring let go counted as delivered, so downstream backpressure is not
   misread), the channel is taken out of the lockstep gate and its port emits
   **zeros** — a rate test because a dying dongle usually *trickles* rather than stops,
   and a trickle would otherwise pace the whole array at its crawl. The healthy

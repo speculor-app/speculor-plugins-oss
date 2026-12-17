@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 
 // ── device registry ─────────────────────────────────────────────────
@@ -89,6 +90,7 @@ struct RtlSdrState {
 
     // parameters — Device group
     int32_t device_idx = 0;
+    std::string device_id;  // the choice's id: the receiver's serial and its index when listed
 
     // parameters — Tuning group
     int32_t center_freq = 100000000; // 100 MHz
@@ -120,13 +122,15 @@ struct RtlSdrState {
     // different tuners (an R820T2 and an R828D snap to different steps).
     int gains[64];
     int gain_count = 0;
-
-    // cached
-    double actual_sample_rate = 2048000.0;
+    int gain_step = 0;  // the manual gain the tuner last took, tenths of a dB
 
     // output
     std::vector<int16_t> batch_buffer;
     uint64_t sample_count = 0;
+    uint64_t sequence = 0;   // the last block's
+    uint64_t lost_told = 0;  // samples lost to a pipeline that fell behind, as last told
+    int64_t told_ns = 0;
+    bool told = false;
     bool streaming = false;
 };
 
@@ -154,7 +158,7 @@ static void apply_manual_gain(RtlSdrState* s, float gain_db)
         }
         target = best;
     }
-    s->device->set_tuner_gain(target);
+    if (s->device->set_tuner_gain(target)) s->gain_step = target;
 }
 
 // Apply the AGC/manual gain configuration. When enabling AGC, the tuner's
@@ -314,7 +318,11 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
     auto* dev = s->device.get();
     bool live = dev && dev->is_open();
 
-    if (spc::try_set_enum(name, value, "device", s->device_idx)) return 0;
+    if (spc::try_set_enum(name, value, "device", s->device_idx)) {
+        const auto& e = value->enum_val;
+        s->device_id = e.value >= 0 && e.value < SPC_PARAM_ENUM_MAX ? e.ids[e.value] : "";
+        return 0;
+    }
 
     if (spc::try_set_int(name, value, SPC_SDR_CENTER_FREQ, s->center_freq)) {
         if (live) {
@@ -331,7 +339,6 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
         return 0;
     }
     if (spc::try_set_int(name, value, SPC_SDR_SAMPLE_RATE, s->sample_rate)) {
-        s->actual_sample_rate = static_cast<double>(s->sample_rate);
         if (live) dev->set_sample_rate(static_cast<uint32_t>(s->sample_rate));
         return 0;
     }
@@ -416,23 +423,44 @@ static int list_options(uint32_t param, const SpcValue*, int refresh,
 
 // ── streaming ───────────────────────────────────────────────────────
 
+// The receiver the device choice names among those found now: by its id, else
+// by the serial in its id where no other receiver has it, as of one moved to
+// another port; by the scan it was chosen from where it has no id.
+static const spc::rtlsdr::RtlSdrDeviceInfo* find_chosen(
+    const RtlSdrState* s, const std::vector<spc::rtlsdr::RtlSdrDeviceInfo>& found)
+{
+    if (s->device_id.empty()) {
+        if (s->device_idx >= g_registry.count) return nullptr;
+        const uint32_t index = g_registry.device_indices[s->device_idx];
+        for (const auto& f : found)
+            if (f.index == index) return &f;
+        return nullptr;
+    }
+    const auto at = s->device_id.rfind('@');
+    const std::string serial = at == std::string::npos ? "" : s->device_id.substr(0, at);
+    const spc::rtlsdr::RtlSdrDeviceInfo* only = nullptr;
+    int same = 0;
+    for (const auto& f : found) {
+        if (s->device_id == std::string(f.serial) + "@" + std::to_string(f.index)) return &f;
+        if (!serial.empty() && serial == f.serial) {
+            only = &f;
+            ++same;
+        }
+    }
+    return same == 1 ? only : nullptr;
+}
+
 static int start(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
     s->sample_count = 0;
+    s->sequence = 0;
+    s->lost_told = 0;
+    s->told = false;
 
     if (s->device_idx == 0) {
         SPC_LOG_INFO(&s->host.cached_log, "RTL-SDR: no device selected");
         return 0;
-    }
-
-    // A project restores its saved device by appending the option it recorded
-    // when nothing in the current scan matches, so the index can point past
-    // everything this registry knows — there is no hardware index behind it.
-    if (s->device_idx >= g_registry.count) {
-        SPC_LOG_ERROR(&s->host.cached_log,
-                      "RTL-SDR: the saved device is not connected — rescan and select one");
-        return -1;
     }
 
     if (!spc::rtlsdr::RtlSdrDevice::is_api_loaded()) {
@@ -440,9 +468,16 @@ static int start(SpcPluginInstance* inst)
         return -1;
     }
 
-    uint32_t hw_index = g_registry.device_indices[s->device_idx];
-    s->device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log);
-    if (!s->device->open(hw_index)) {
+    const auto found = spc::rtlsdr::RtlSdrDevice::enumerate();
+    const auto* chosen = find_chosen(s, found);
+    if (!chosen) {
+        SPC_LOG_ERROR(&s->host.cached_log,
+                      "RTL-SDR: the saved device is not connected — rescan and select one");
+        return -1;
+    }
+
+    s->device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
+    if (!s->device->open(chosen->index)) {
         s->device.reset();
         return -1;
     }
@@ -453,7 +488,6 @@ static int start(SpcPluginInstance* inst)
     // apply all parameters
     uint32_t rate = static_cast<uint32_t>(s->sample_rate);
     s->device->set_sample_rate(rate);
-    s->actual_sample_rate = static_cast<double>(rate);
 
     // Direct sampling first: a freshly opened device is in normal tuner mode,
     // and a mode change re-initialises the tuner — anything set before it
@@ -518,6 +552,22 @@ static void request_stop(SpcPluginInstance* inst)
 // ── process ─────────────────────────────────────────────────────────
 
 static constexpr uint32_t BATCH_SIZE = 4096;
+static constexpr int64_t TELL_LOST_EVERY_NS = 5'000'000'000;
+
+// Says, at most every few seconds, how many samples a pipeline that fell
+// behind lost.
+static void tell_lost(RtlSdrState* s)
+{
+    const uint64_t lost = s->device->dropped_samples();
+    if (lost == s->lost_told) return;
+    const int64_t now = spc::clock::now_mono_ns(s->host);
+    if (s->told && now - s->told_ns < TELL_LOST_EVERY_NS) return;
+    SPC_LOG_WARN(&s->host.cached_log, "RTL-SDR: the pipeline fell behind, and %llu samples were lost",
+                 static_cast<unsigned long long>(lost - s->lost_told));
+    s->lost_told = lost;
+    s->told_ns = now;
+    s->told = true;
+}
 
 static int process(SpcPluginInstance* inst, SpcStep* step)
 {
@@ -531,7 +581,9 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
         return 0;
     }
 
-    uint32_t batch = s->device->read_iq(s->batch_buffer.data(), BATCH_SIZE);
+    tell_lost(s);
+    spc::rtlsdr::RtlSdrDevice::Taken taken;
+    uint32_t batch = s->device->read_iq(s->batch_buffer.data(), BATCH_SIZE, &taken);
     if (batch == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return 0;
@@ -542,18 +594,17 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     std::memcpy(out->data, s->batch_buffer.data(),
                 static_cast<size_t>(batch) * 4);
 
-    auto ts = spc::clock::now_utc_ns(s->host);
-
+    const double rate = taken.rate_hz;
     spc::sdr::set_iq_metadata(
         *out,
-        s->actual_sample_rate,
-        static_cast<double>(s->center_freq),
-        s->actual_sample_rate, // bandwidth ≈ sample rate for RTL-SDR
-        s->agc_enabled ? 0.0 : static_cast<double>(s->gain_db), // manual gain in dB (0 = AGC)
+        rate,
+        static_cast<double>(taken.center_hz),
+        s->bandwidth > 0 ? std::min(rate, static_cast<double>(s->bandwidth)) : rate,
+        s->agc_enabled ? SPC_UNSET_GAIN : s->gain_step / 10.0,
         s->agc_enabled != 0,
         8, // RTL-SDR native bit depth
-        s->sample_count / BATCH_SIZE,
-        ts
+        ++s->sequence,
+        taken.first_utc_ns
     );
 
     outputs[0].type = SPC_DATA_SIGNAL;

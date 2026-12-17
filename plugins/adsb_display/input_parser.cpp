@@ -163,135 +163,144 @@ void parse_enrichment_record(MapDisplayState* s, const SpcData* inputs,
     }
 }
 
-std::vector<AircraftView> read_aircraft_data(MapDisplayState* s,
-                                             const SpcData* inputs,
-                                             uint32_t input_count)
+std::optional<std::vector<AircraftView>> read_aircraft_data(MapDisplayState* s,
+                                                            const SpcData* inputs,
+                                                            uint32_t input_count)
 {
-    std::vector<AircraftView> aircraft;
-    if (input_count > 0 && inputs[0].type == SPC_DATA_TABLE && inputs[0].table) {
-        const SpcTable* tbl = inputs[0].table;
-        resolve_offsets(s, tbl);
+    if (input_count == 0 || inputs[0].type != SPC_DATA_TABLE || !inputs[0].table)
+        return std::nullopt;
+    const SpcTable* tbl = inputs[0].table;
+    resolve_offsets(s, tbl);
+    if (s->off_icao == SPC_NO_FIELD || s->off_lat == SPC_NO_FIELD || s->off_lon == SPC_NO_FIELD)
+        return std::nullopt;
 
-        aircraft.reserve(tbl->record_count);
-        for (uint32_t i = 0; i < tbl->record_count; ++i) {
-            AircraftView ac;
-            ac.icao     = spc_table_get_uint32(tbl, i, s->off_icao);
-            ac.lat      = spc_table_get_float64(tbl, i, s->off_lat);
-            ac.lon      = spc_table_get_float64(tbl, i, s->off_lon);
-            ac.alt      = spc_table_get_int32(tbl, i, s->off_alt);
-            ac.track    = spc_table_get_float(tbl, i, s->off_track);
-            ac.gs       = spc_table_get_float(tbl, i, s->off_gs);
+    std::vector<AircraftView> aircraft;
+    aircraft.reserve(tbl->record_count);
+    for (uint32_t i = 0; i < tbl->record_count; ++i) {
+        AircraftView ac;
+        ac.icao     = spc_table_get_uint32(tbl, i, s->off_icao);
+        ac.lat      = spc_table_get_float64(tbl, i, s->off_lat);
+        ac.lon      = spc_table_get_float64(tbl, i, s->off_lon);
+        if (s->off_alt != SPC_NO_FIELD)
+            ac.alt = spc_table_get_int32(tbl, i, s->off_alt);
+        if (s->off_track != SPC_NO_FIELD)
+            ac.track = spc_table_get_float(tbl, i, s->off_track);
+        if (s->off_gs != SPC_NO_FIELD)
+            ac.gs = spc_table_get_float(tbl, i, s->off_gs);
+        if (s->off_ground != SPC_NO_FIELD)
             ac.on_ground = spc_table_get_bool(tbl, i, s->off_ground);
+        if (s->off_callsign != SPC_NO_FIELD)
             ac.callsign = spc_table_get_string(tbl, i, s->off_callsign);
 
-            if (s->off_category != UINT32_MAX)
-                ac.category = spc_table_get_uint8(tbl, i, s->off_category);
-            if (s->off_db_flags != UINT32_MAX)
-                ac.db_flags = spc_table_get_uint8(tbl, i, s->off_db_flags);
-            if (s->off_emergency != UINT32_MAX)
-                ac.emergency = spc_table_get_uint8(tbl, i, s->off_emergency);
+        if (s->off_category != UINT32_MAX)
+            ac.category = spc_table_get_uint8(tbl, i, s->off_category);
+        if (s->off_db_flags != UINT32_MAX)
+            ac.db_flags = spc_table_get_uint8(tbl, i, s->off_db_flags);
+        if (s->off_emergency != UINT32_MAX)
+            ac.emergency = spc_table_get_uint8(tbl, i, s->off_emergency);
 
-            // extended fields for list panel and tooltip
-            if (s->off_squawk != UINT32_MAX)
-                ac.squawk = spc_table_get_uint16(tbl, i, s->off_squawk);
-            if (s->off_rssi != UINT32_MAX)
-                ac.rssi = spc_table_get_float(tbl, i, s->off_rssi);
-            if (s->off_seen != UINT32_MAX)
-                ac.seen = spc_table_get_float(tbl, i, s->off_seen);
-            if (s->off_seen_pos != UINT32_MAX)
-                ac.seen_pos = spc_table_get_float(tbl, i, s->off_seen_pos);
-            if (s->off_msg_count != UINT32_MAX)
-                ac.msg_count = spc_table_get_uint32(tbl, i, s->off_msg_count);
-            if (s->off_ias != UINT32_MAX)
-                ac.ias = spc_table_get_float(tbl, i, s->off_ias);
-            if (s->off_tas != UINT32_MAX)
-                ac.tas = spc_table_get_float(tbl, i, s->off_tas);
-            if (s->off_mach != UINT32_MAX)
-                ac.mach_num = spc_table_get_float(tbl, i, s->off_mach);
-            if (s->off_mag_heading != UINT32_MAX)
-                ac.mag_heading = spc_table_get_float(tbl, i, s->off_mag_heading);
-            if (s->off_true_heading != UINT32_MAX)
-                ac.true_heading = spc_table_get_float(tbl, i, s->off_true_heading);
-            if (s->off_baro_rate != UINT32_MAX)
-                ac.baro_rate = spc_table_get_int32(tbl, i, s->off_baro_rate);
-            if (s->off_geom_rate != UINT32_MAX)
-                ac.geom_rate = spc_table_get_int32(tbl, i, s->off_geom_rate);
-            if (s->off_nav_alt_mcp != UINT32_MAX)
-                ac.nav_alt_mcp = spc_table_get_int32(tbl, i, s->off_nav_alt_mcp);
-            if (s->off_nav_alt_fms != UINT32_MAX)
-                ac.nav_alt_fms = spc_table_get_int32(tbl, i, s->off_nav_alt_fms);
-            if (s->off_msg_source != UINT32_MAX)
-                ac.msg_source = spc_table_get_uint8(tbl, i, s->off_msg_source);
-            if (s->off_spi != UINT32_MAX)
-                ac.spi = spc_table_get_bool(tbl, i, s->off_spi);
-            if (s->off_alert != UINT32_MAX)
-                ac.alert = spc_table_get_bool(tbl, i, s->off_alert);
-            if (s->off_registration != UINT32_MAX)
-                ac.registration = spc_table_get_string(tbl, i, s->off_registration);
-            if (s->off_type_code != UINT32_MAX)
-                ac.type_code_str = spc_table_get_string(tbl, i, s->off_type_code);
-            if (s->off_airline_icao != UINT32_MAX)
-                ac.airline_icao = spc_table_get_string(tbl, i, s->off_airline_icao);
-            if (s->off_origin_icao != UINT32_MAX)
-                ac.origin_icao = spc_table_get_string(tbl, i, s->off_origin_icao);
-            if (s->off_dest_icao != UINT32_MAX)
-                ac.dest_icao = spc_table_get_string(tbl, i, s->off_dest_icao);
+        // extended fields for list panel and tooltip
+        if (s->off_squawk != UINT32_MAX)
+            ac.squawk = spc_table_get_uint16(tbl, i, s->off_squawk);
+        if (s->off_rssi != UINT32_MAX)
+            ac.rssi = spc_table_get_float(tbl, i, s->off_rssi);
+        if (s->off_seen != UINT32_MAX)
+            ac.seen = spc_table_get_float(tbl, i, s->off_seen);
+        if (s->off_seen_pos != UINT32_MAX)
+            ac.seen_pos = spc_table_get_float(tbl, i, s->off_seen_pos);
+        if (s->off_msg_count != UINT32_MAX)
+            ac.msg_count = spc_table_get_uint32(tbl, i, s->off_msg_count);
+        if (s->off_ias != UINT32_MAX)
+            ac.ias = spc_table_get_float(tbl, i, s->off_ias);
+        if (s->off_tas != UINT32_MAX)
+            ac.tas = spc_table_get_float(tbl, i, s->off_tas);
+        if (s->off_mach != UINT32_MAX)
+            ac.mach_num = spc_table_get_float(tbl, i, s->off_mach);
+        if (s->off_mag_heading != UINT32_MAX)
+            ac.mag_heading = spc_table_get_float(tbl, i, s->off_mag_heading);
+        if (s->off_true_heading != UINT32_MAX)
+            ac.true_heading = spc_table_get_float(tbl, i, s->off_true_heading);
+        if (s->off_baro_rate != UINT32_MAX)
+            ac.baro_rate = spc_table_get_int32(tbl, i, s->off_baro_rate);
+        if (s->off_geom_rate != UINT32_MAX)
+            ac.geom_rate = spc_table_get_int32(tbl, i, s->off_geom_rate);
+        if (s->off_nav_alt_mcp != UINT32_MAX)
+            ac.nav_alt_mcp = spc_table_get_int32(tbl, i, s->off_nav_alt_mcp);
+        if (s->off_nav_alt_fms != UINT32_MAX)
+            ac.nav_alt_fms = spc_table_get_int32(tbl, i, s->off_nav_alt_fms);
+        if (s->off_msg_source != UINT32_MAX)
+            ac.msg_source = spc_table_get_uint8(tbl, i, s->off_msg_source);
+        if (s->off_spi != UINT32_MAX)
+            ac.spi = spc_table_get_bool(tbl, i, s->off_spi);
+        if (s->off_alert != UINT32_MAX)
+            ac.alert = spc_table_get_bool(tbl, i, s->off_alert);
+        if (s->off_registration != UINT32_MAX)
+            ac.registration = spc_table_get_string(tbl, i, s->off_registration);
+        if (s->off_type_code != UINT32_MAX)
+            ac.type_code_str = spc_table_get_string(tbl, i, s->off_type_code);
+        if (s->off_airline_icao != UINT32_MAX)
+            ac.airline_icao = spc_table_get_string(tbl, i, s->off_airline_icao);
+        if (s->off_origin_icao != UINT32_MAX)
+            ac.origin_icao = spc_table_get_string(tbl, i, s->off_origin_icao);
+        if (s->off_dest_icao != UINT32_MAX)
+            ac.dest_icao = spc_table_get_string(tbl, i, s->off_dest_icao);
 
-            // apply enrichment data from RECORD cache
-            if (auto it = s->enrichment_cache.find(ac.icao); it != s->enrichment_cache.end()) {
-                const auto& e = it->second;
-                if (!e.origin_iata.empty()) ac.origin_iata = e.origin_iata;
-                if (!e.dest_iata.empty())   ac.dest_iata = e.dest_iata;
-                // prefer city name over full airport name
-                if (!e.origin_municipality.empty())
-                    ac.origin_name = e.origin_municipality;
-                else if (!e.origin_name.empty())
-                    ac.origin_name = e.origin_name;
-                if (!e.dest_municipality.empty())
-                    ac.dest_name = e.dest_municipality;
-                else if (!e.dest_name.empty())
-                    ac.dest_name = e.dest_name;
-                if (!e.airline_name.empty())  ac.airline_name = e.airline_name;
-                if (!e.manufacturer.empty())  ac.manufacturer = e.manufacturer;
-                if (!e.aircraft_type.empty()) ac.aircraft_type = e.aircraft_type;
-                if (!e.owner.empty())         ac.owner = e.owner;
-                if (!e.photo_thumb_url.empty()) ac.photo_url = e.photo_thumb_url;
-            }
-
-            auto* country = icao_lookup_country(ac.icao);
-            if (country) {
-                ac.country_code = country->code;
-                ac.country_name = country->name;
-            }
-
-            if (ac.lat == 0.0 && ac.lon == 0.0) continue;
-
-            // Pre-format label strings once per frame so the per-aircraft
-            // draw loop in aircraft_layer.cpp can blit them directly
-            // (callsign + altitude + VS rate are each drawn twice — halo +
-            // main — so caching halves the formatting work alongside the
-            // allocation savings).
-            if (ac.callsign.empty())
-                ac.cs_label = std::format("{:06X}", ac.icao);
-            else
-                ac.cs_label = ac.callsign;
-            if (ac.msg_source == 5)
-                ac.cs_label = "M." + ac.cs_label;
-
-            if (ac.alt != 0)
-                ac.alt_label = format_altitude(ac.alt, s->cur.unit_system);
-
-            if (s->cur.show_vs_indicator) {
-                int32_t vs_fpm = ac.geom_rate != 0 ? ac.geom_rate : ac.baro_rate;
-                if (std::abs(vs_fpm) >= 300) {
-                    ac.vs_label = (s->cur.unit_system == 1)
-                        ? std::format("{}", std::abs(fpm_to_mpm(vs_fpm)))
-                        : std::format("{}", std::abs(vs_fpm));
-                }
-            }
-
-            aircraft.push_back(std::move(ac));
+        // apply enrichment data from RECORD cache
+        if (auto it = s->enrichment_cache.find(ac.icao); it != s->enrichment_cache.end()) {
+            const auto& e = it->second;
+            if (!e.origin_iata.empty()) ac.origin_iata = e.origin_iata;
+            if (!e.dest_iata.empty())   ac.dest_iata = e.dest_iata;
+            // prefer city name over full airport name
+            if (!e.origin_municipality.empty())
+                ac.origin_name = e.origin_municipality;
+            else if (!e.origin_name.empty())
+                ac.origin_name = e.origin_name;
+            if (!e.dest_municipality.empty())
+                ac.dest_name = e.dest_municipality;
+            else if (!e.dest_name.empty())
+                ac.dest_name = e.dest_name;
+            if (!e.airline_name.empty())  ac.airline_name = e.airline_name;
+            if (!e.manufacturer.empty())  ac.manufacturer = e.manufacturer;
+            if (!e.aircraft_type.empty()) ac.aircraft_type = e.aircraft_type;
+            if (ac.registration.empty()) ac.registration = e.registration;
+            if (ac.type_code_str.empty()) ac.type_code_str = e.icao_type;
+            if (!e.owner.empty())         ac.owner = e.owner;
+            if (!e.photo_thumb_url.empty()) ac.photo_url = e.photo_thumb_url;
         }
+
+        auto* country = icao_lookup_country(ac.icao);
+        if (country) {
+            ac.country_code = country->code;
+            ac.country_name = country->name;
+        }
+
+        if (ac.lat == 0.0 && ac.lon == 0.0) continue;
+
+        // Pre-format label strings once per frame so the per-aircraft
+        // draw loop in aircraft_layer.cpp can blit them directly
+        // (callsign + altitude + VS rate are each drawn twice — halo +
+        // main — so caching halves the formatting work alongside the
+        // allocation savings).
+        if (ac.callsign.empty())
+            ac.cs_label = std::format("{:06X}", ac.icao);
+        else
+            ac.cs_label = ac.callsign;
+        if (ac.msg_source == 5)
+            ac.cs_label = "M." + ac.cs_label;
+
+        if (ac.alt != 0)
+            ac.alt_label = format_altitude(ac.alt, s->cur.unit_system);
+
+        if (s->cur.show_vs_indicator) {
+            int32_t vs_fpm = ac.geom_rate != 0 ? ac.geom_rate : ac.baro_rate;
+            if (std::abs(vs_fpm) >= 300) {
+                ac.vs_label = (s->cur.unit_system == 1)
+                    ? std::format("{}", std::abs(fpm_to_mpm(vs_fpm)))
+                    : std::format("{}", std::abs(vs_fpm));
+            }
+        }
+
+        aircraft.push_back(std::move(ac));
     }
     return aircraft;
 }

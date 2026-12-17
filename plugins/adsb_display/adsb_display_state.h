@@ -222,8 +222,9 @@ struct DownloadResult { TileKey key; cv::Mat tile; };
 
 struct DownloadQueue
 {
-    std::mutex queue_mutex;       // protects pending, completed and next_server
+    std::mutex queue_mutex;       // protects pending, fetching, completed and next_server
     std::deque<DownloadRequest> pending;
+    std::optional<TileKey> fetching;
     std::deque<DownloadResult> completed;
     std::optional<std::string> next_server;  // set by update_server(), taken by the worker
     std::thread worker;
@@ -262,14 +263,20 @@ struct DownloadQueue
         downloader.cleanup();
     }
 
-    void request(const TileKey& key)
+    // The tiles to fetch, in order, in place of those asked for before.
+    void want(const std::vector<TileKey>& keys)
     {
         std::lock_guard lock(queue_mutex);
-        for (const auto& r : pending)
-            if (r.key == key) return;
-        for (const auto& r : completed)
-            if (r.key == key) return;
-        pending.push_back({key});
+        pending.clear();
+        for (const auto& key : keys) {
+            if (fetching && *fetching == key) continue;
+            if (std::any_of(completed.begin(), completed.end(),
+                            [&](const DownloadResult& r) { return r.key == key; })
+                || std::any_of(pending.begin(), pending.end(),
+                               [&](const DownloadRequest& r) { return r.key == key; }))
+                continue;
+            pending.push_back({key});
+        }
     }
 
     // Returns at once. The cancel goes first: stored after next_server, it could
@@ -306,6 +313,7 @@ private:
                 if (!pending.empty()) {
                     req = pending.front();
                     pending.pop_front();
+                    fetching = req.key;
                     have_req = true;
                 }
             }
@@ -328,11 +336,10 @@ private:
 
             cv::Mat tile = downloader.fetch(req.key, cancel);
 
-            if (!tile.empty()) {
-                std::lock_guard lock(queue_mutex);
-                if (!next_server)   // else it came from the server being replaced
-                    completed.push_back({req.key, std::move(tile)});
-            }
+            std::lock_guard lock(queue_mutex);
+            fetching.reset();
+            if (!tile.empty() && !next_server)   // else it came from the server being replaced
+                completed.push_back({req.key, std::move(tile)});
         }
     }
 };
@@ -389,9 +396,9 @@ struct AircraftView
 {
     uint32_t icao;
     double lat, lon;
-    int32_t alt;
-    float track, gs;
-    bool on_ground;
+    int32_t alt = 0;
+    float track = 0.0f, gs = 0.0f;
+    bool on_ground = false;
     uint8_t category = 0;
     uint8_t db_flags = 0;
     uint8_t emergency = 0;
@@ -703,12 +710,14 @@ struct MapDisplayState
     std::atomic<float> zoom{6.0f};
     std::atomic<float> radius{50.0f};
 
-    // The view as this plugin last gave it to the host (push_view); NaN until
-    // it has. Written where parameters are applied and on the worker only.
-    double pushed_lat = std::numeric_limits<double>::quiet_NaN();
-    double pushed_lon = std::numeric_limits<double>::quiet_NaN();
-    float pushed_zoom = std::numeric_limits<float>::quiet_NaN();
-    float pushed_radius = std::numeric_limits<float>::quiet_NaN();
+    // The view as this plugin last gave it to the host (push_view), valid once
+    // view_pushed; no NaN sentinel, which MSVC's /fp:fast compares equal to
+    // anything. Written where parameters are applied and on the worker only.
+    bool view_pushed = false;
+    double pushed_lat = 0.0;
+    double pushed_lon = 0.0;
+    float pushed_zoom = 0.0f;
+    float pushed_radius = 0.0f;
 
     // tracked maximum distance — worker-owned (written in process)
     double max_range_km = 0.0;
@@ -721,11 +730,14 @@ struct MapDisplayState
 
     // interactive state (updated by ui_input, read by process)
     std::atomic<bool> drag_active{false};
+    bool press_active = false;  // the left button went down on the map; the event thread's
     float drag_start_x = 0.0f, drag_start_y = 0.0f;
     double drag_start_lat = 0.0, drag_start_lon = 0.0;
 
     // last computed view (written by process, read by ui_input for coord conversion)
     std::atomic<float> last_zoom{6.0f};
+    std::atomic<double> last_center_lat{51.5};
+    std::atomic<double> last_center_lon{-0.1};
     std::atomic<double> last_origin_tx{0.0};
     std::atomic<double> last_origin_ty{0.0};
     std::atomic<int> last_map_w{1200};
@@ -768,6 +780,7 @@ struct MapDisplayState
 
     // ── first-seen tracking (for "time tracked" column) ───────────────
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> first_seen;
+    std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> last_heard;
 
     // ── country flag cache ────────────────────────────────────────────
     CountryFlagCache flag_cache;
@@ -960,7 +973,7 @@ struct MapDisplayState
     // ── map overlay buttons ───────────────────────────────────────────
     // "Center GPS" and "Fit All", top-left of the map. The worker lays them
     // out as it draws them; the event thread records a click on one for the
-    // worker's next frame, and lets the map have the event too.
+    // worker's next frame, and the map starts no drag from it.
     struct MapButtons {
         std::mutex mutex;
         cv::Rect rects[2];
@@ -975,13 +988,19 @@ struct MapDisplayState
             canvas_h = h;
         }
 
-        void handle_event(const SpcUiInput* e) {
-            if (e->type != SPC_UI_MOUSE_PRESS || e->mouse.button != SPC_MOUSE_BUTTON_LEFT) return;
+        // true: the press was on a button
+        bool handle_event(const SpcUiInput* e) {
+            if (e->type != SPC_UI_MOUSE_PRESS || e->mouse.button != SPC_MOUSE_BUTTON_LEFT) return false;
             std::lock_guard lock(mutex);
             const int px = static_cast<int>(e->mouse.x * static_cast<float>(canvas_w));
             const int py = static_cast<int>(e->mouse.y * static_cast<float>(canvas_h));
+            bool on_button = false;
             for (int i = 0; i < 2; ++i)
-                if (rects[i].contains(cv::Point(px, py))) clicked[i].store(true, std::memory_order_relaxed);
+                if (rects[i].contains(cv::Point(px, py))) {
+                    clicked[i].store(true, std::memory_order_relaxed);
+                    on_button = true;
+                }
+            return on_button;
         }
 
         bool take_click(int i) { return clicked[i].exchange(false, std::memory_order_relaxed); }

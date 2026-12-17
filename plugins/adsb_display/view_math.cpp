@@ -6,40 +6,48 @@
 #include <cmath>
 #include <numbers>
 
-double zoom_for_span(double lat_span, double lon_span, int w, int h)
+double zoom_for_span(double span_x, double span_y, int w, int h)
 {
-    if (lat_span < 0.001) lat_span = 0.001;
-    if (lon_span < 0.001) lon_span = 0.001;
-
-    // solve span / 360 * 2^z * tile_size <= viewport
-    double z_lon = std::log2(w / (lon_span / 360.0 * k_tile_size));
-    double z_lat = std::log2(h / (lat_span / 180.0 * k_tile_size));
-    return std::clamp(std::min(z_lon, z_lat), 2.0, 18.0);
+    const auto fit = [](int pixels, double tiles) {
+        return std::log2(pixels / (std::max(tiles, 1e-9) * k_tile_size));
+    };
+    return std::clamp(std::min(fit(w, span_x), fit(h, span_y)), 2.0, 18.0);
 }
 
-void radius_to_span(double radius_km, double lat_deg,
-                    double& lat_span, double& lon_span)
+double zoom_for_radius(double radius_km, double lat, int w, int h)
 {
-    // 1 deg latitude ~= 110.574 km, 1 deg longitude ~= 111.32 * cos(lat) km
-    lat_span = (radius_km * 2.0) / 110.574;
-    double cos_lat = std::cos(lat_deg * std::numbers::pi / 180.0);
-    if (cos_lat < 0.01) cos_lat = 0.01;
-    lon_span = (radius_km * 2.0) / (111.32 * cos_lat);
+    const double side = std::max(std::min(w, h), 1);
+    const double ground = k_equator_km * std::max(std::cos(lat * std::numbers::pi / 180.0), 1e-6);
+    return std::clamp(std::log2(side * ground / (2.0 * k_tile_size * std::max(radius_km, 1e-3))),
+                      2.0, 18.0);
 }
 
-void sync_radius_from_zoom(MapDisplayState* s, int h)
+double radius_for_zoom(double zoom, double lat, int w, int h)
 {
-    double zoom = static_cast<double>(s->zoom.load(std::memory_order_relaxed));
-    double lat_span = h / (std::exp2(zoom) * k_tile_size) * 180.0;
-    s->radius.store(static_cast<float>(lat_span / 2.0 * 110.574),
-                    std::memory_order_relaxed);
+    return std::min(w, h) / 2.0 * k_equator_km * std::cos(lat * std::numbers::pi / 180.0)
+         / (k_tile_size * std::exp2(zoom));
 }
 
-void sync_zoom_from_radius(MapDisplayState* s, int w, int h)
+void sync_radius_from_zoom(MapDisplayState* s, int map_w, int h)
 {
-    double lat_span, lon_span;
-    radius_to_span(static_cast<double>(s->radius.load(std::memory_order_relaxed)),
-                   s->center_lat.load(std::memory_order_relaxed), lat_span, lon_span);
-    s->zoom.store(static_cast<float>(zoom_for_span(lat_span, lon_span, w, h)),
+    const double radius = radius_for_zoom(s->zoom.load(std::memory_order_relaxed),
+                                          s->center_lat.load(std::memory_order_relaxed), map_w, h);
+    s->radius.store(static_cast<float>(std::clamp(radius, 1.0, 5000.0)), std::memory_order_relaxed);
+}
+
+void hold_view(MapDisplayState* s)
+{
+    if (s->interactive_view.load(std::memory_order_acquire)) return;
+    s->center_lat.store(s->last_center_lat.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    s->center_lon.store(s->last_center_lon.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    s->zoom.store(s->last_zoom.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    s->interactive_view.store(true, std::memory_order_release);
+}
+
+void sync_zoom_from_radius(MapDisplayState* s, int map_w, int h)
+{
+    s->zoom.store(static_cast<float>(zoom_for_radius(s->radius.load(std::memory_order_relaxed),
+                                                     s->center_lat.load(std::memory_order_relaxed),
+                                                     map_w, h)),
                   std::memory_order_relaxed);
 }

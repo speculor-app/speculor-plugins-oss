@@ -73,6 +73,29 @@ if(_bgs)
     message(STATUS "[tests] behaviour registered for: ${_bgs}")
 endif()
 
+# ── subsense_bgs: its descriptor, its frame formats, its masks everywhere ─
+if(TARGET subsense_bgs)
+    spc_add_plugin_test(spc_subsense_bgs_tests
+        SOURCES subsense_bgs_runner.cpp
+        PLUGINS subsense_bgs
+    )
+    add_test(NAME behaviour.subsense_bgs_model
+             COMMAND spc_subsense_bgs_tests $<TARGET_FILE:subsense_bgs>)
+    set_tests_properties(behaviour.subsense_bgs_model PROPERTIES TIMEOUT 120)
+endif()
+
+# SKIPs (exit 0) without a Vulkan device.
+if(TARGET subsense_bgs AND SPC_VULKAN_FOUND)
+    spc_add_plugin_test(spc_subsense_bgs_gpu_tests
+        SOURCES subsense_bgs_gpu_runner.cpp display_gpu_harness.cpp
+        PLUGINS subsense_bgs
+    )
+    spc_enable_gpu(spc_subsense_bgs_gpu_tests)
+    add_test(NAME behaviour.subsense_bgs_gpu
+             COMMAND spc_subsense_bgs_gpu_tests $<TARGET_FILE:subsense_bgs>)
+    set_tests_properties(behaviour.subsense_bgs_gpu PROPERTIES TIMEOUT 120)
+endif()
+
 # ── no-hardware paths: SDR sources ───────────────────────────────────
 # CI has no radio, but the paths worth covering do not need one: scanning with
 # nothing attached, starting with no device selected, and the shutdown sequence
@@ -96,6 +119,40 @@ if(_sdr)
         set_tests_properties(nohardware.${_p} PROPERTIES TIMEOUT 120)
     endforeach()
     message(STATUS "[tests] no-hardware registered for: ${_sdr}")
+endif()
+
+# ── RTL-SDR sources streaming from a stand-in librtlsdr ──────────────
+# fake_rtlsdr is linked into the test as rtlsdr.dll / librtlsdr.so.0, so the
+# plugin's load of librtlsdr by name finds it already loaded. The two share a
+# folder of their own, away from the real rtlsdr.dll and the other tests.
+set(_rtl "")
+foreach(_p rtl_sdr nesdr)
+    if(TARGET ${_p})
+        list(APPEND _rtl ${_p})
+    endif()
+endforeach()
+
+if(_rtl)
+    set(_fake_dir ${CMAKE_CURRENT_BINARY_DIR}/fake_rtlsdr)
+    add_library(fake_rtlsdr SHARED fake_rtlsdr.cpp)
+    target_compile_definitions(fake_rtlsdr PRIVATE FAKE_RTLSDR_BUILD)
+    set_target_properties(fake_rtlsdr PROPERTIES
+        OUTPUT_NAME rtlsdr
+        SOVERSION 0
+        RUNTIME_OUTPUT_DIRECTORY ${_fake_dir}
+        LIBRARY_OUTPUT_DIRECTORY ${_fake_dir}
+    )
+    spc_add_plugin_test(spc_sdr_stream
+        SOURCES rtl_sdr_stream_runner.cpp
+        PLUGINS ${_rtl}
+    )
+    target_link_libraries(spc_sdr_stream PRIVATE fake_rtlsdr)
+    set_target_properties(spc_sdr_stream PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
+    foreach(_p ${_rtl})
+        add_test(NAME stream.${_p} COMMAND spc_sdr_stream $<TARGET_FILE:${_p}>)
+        set_tests_properties(stream.${_p} PROPERTIES TIMEOUT 120)
+    endforeach()
+    message(STATUS "[tests] stream registered for: ${_rtl}")
 endif()
 
 # ── nesdr: the per-model capability table ────────────────────────────
@@ -129,6 +186,16 @@ if(TARGET adsb_display)
              COMMAND spc_adsb_display_tests $<TARGET_FILE:adsb_display>)
     set_tests_properties(display.adsb_display PROPERTIES TIMEOUT 120)
     message(STATUS "[tests] display registered for: adsb_display")
+
+    # Where the map looks and what it draws there: the view's zoom and
+    # radius, presses, drags and clicks, rings, tiles, the list.
+    spc_add_plugin_test(spc_adsb_display_view_tests
+        SOURCES adsb_display_view_runner.cpp
+        PLUGINS adsb_display
+    )
+    add_test(NAME display.adsb_display_view
+             COMMAND spc_adsb_display_view_tests $<TARGET_FILE:adsb_display>)
+    set_tests_properties(display.adsb_display_view PROPERTIES TIMEOUT 120)
 endif()
 
 # ── adsb_display draws the same map on the GPU as on the CPU ──────────

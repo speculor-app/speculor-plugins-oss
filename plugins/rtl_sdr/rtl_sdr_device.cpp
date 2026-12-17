@@ -1,4 +1,6 @@
 #include "rtl_sdr_device.h"
+#include <spc_clock.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -48,6 +50,7 @@ struct StderrSuppressor {
 namespace spc::rtlsdr {
 
 static constexpr uint32_t RING_CAPACITY = 2097152; // ~1 second at 2 MHz
+static_assert((RING_CAPACITY & (RING_CAPACITY - 1)) == 0, "the ring's positions are masked");
 
 RtlSdrApi RtlSdrDevice::api_{};
 spc::sdr::LibHandle RtlSdrDevice::dll_handle_ = nullptr;
@@ -129,15 +132,14 @@ bool RtlSdrDevice::load_api(SpcLogContext* log)
 
 // ── constructor / destructor ────────────────────────────────────────
 
-RtlSdrDevice::RtlSdrDevice(SpcLogContext* log) : log_(log)
+RtlSdrDevice::RtlSdrDevice(SpcLogContext* log, SpcHost* host)
+    : log_(log), host_(host), ring_(static_cast<size_t>(RING_CAPACITY) * 2)
 {
-    ring_ = spc_ring_create(RING_CAPACITY, 4); // int16 I/Q pairs
 }
 
 RtlSdrDevice::~RtlSdrDevice()
 {
     close();
-    spc_ring_destroy(ring_);
 }
 
 // ── enumeration ─────────────────────────────────────────────────────
@@ -168,6 +170,13 @@ bool RtlSdrDevice::open(uint32_t device_index)
     if (dev_) close();
     if (!api_.loaded) return false;
 
+    // Read before opening: librtlsdr opens the receiver again to read them,
+    // which can fail once it is open, and a V4 would then pass for a V3.
+    char product[256]{};
+    char serial[256]{};
+    char manufacturer[256]{};
+    api_.GetDeviceUsbStrings(device_index, manufacturer, product, serial);
+
     int open_rc;
     { StderrSuppressor quiet; open_rc = api_.Open(&dev_, device_index); }
     if (open_rc != 0) {
@@ -176,11 +185,6 @@ bool RtlSdrDevice::open(uint32_t device_index)
         return false;
     }
 
-    // detect V3 vs V4 from product string
-    char product[256]{};
-    char serial[256]{};
-    char manufacturer[256]{};
-    api_.GetDeviceUsbStrings(device_index, manufacturer, product, serial);
     is_v4_ = (std::string_view(product).find("R828D") != std::string_view::npos)
            || (std::string_view(product).find("Blog V4") != std::string_view::npos);
 
@@ -239,12 +243,16 @@ void RtlSdrDevice::close()
 
 bool RtlSdrDevice::set_center_freq(uint32_t freq_hz)
 {
-    return dev_ && api_.SetCenterFreq(dev_, freq_hz) == 0;
+    const bool ok = dev_ && api_.SetCenterFreq(dev_, freq_hz) == 0;
+    tuned();
+    return ok;
 }
 
 bool RtlSdrDevice::set_sample_rate(uint32_t rate_hz)
 {
-    return dev_ && api_.SetSampleRate(dev_, rate_hz) == 0;
+    const bool ok = dev_ && api_.SetSampleRate(dev_, rate_hz) == 0;
+    tuned();
+    return ok;
 }
 
 bool RtlSdrDevice::set_bandwidth(uint32_t bw_hz)
@@ -260,6 +268,12 @@ uint32_t RtlSdrDevice::get_center_freq() const
 uint32_t RtlSdrDevice::get_sample_rate() const
 {
     return (dev_ && api_.GetSampleRate) ? api_.GetSampleRate(dev_) : 0;
+}
+
+void RtlSdrDevice::tuned()
+{
+    rate_hz_.store(get_sample_rate(), std::memory_order_relaxed);
+    center_hz_.store(get_center_freq(), std::memory_order_relaxed);
 }
 
 // ── gain ────────────────────────────────────────────────────────────
@@ -298,8 +312,10 @@ int RtlSdrDevice::query_tuner_gains(int* gains, int max_count)
 bool RtlSdrDevice::set_direct_sampling(int mode)
 {
     if (!dev_ || !api_.SetDirectSampling) return false;
-    StderrSuppressor quiet;
-    return api_.SetDirectSampling(dev_, mode) == 0;
+    bool ok;
+    { StderrSuppressor quiet; ok = api_.SetDirectSampling(dev_, mode) == 0; }
+    tuned();
+    return ok;
 }
 
 bool RtlSdrDevice::set_offset_tuning(bool enabled)
@@ -360,32 +376,33 @@ void RtlSdrDevice::async_callback(unsigned char* buf, uint32_t len, void* ctx)
         self->api_.CancelAsync(self->dev_);
         return;
     }
+    self->deliver(buf, len / 2);
+}
 
-    // RTL-SDR outputs unsigned 8-bit interleaved I/Q
-    // convert to signed int16: (uint8 - 128) * 256
-    uint32_t num_samples = len / 2;
-
-    int16_t tmp[16384]; // 8192 I/Q pairs
-    uint32_t offset = 0;
-    while (offset < num_samples) {
-        uint32_t batch = std::min(num_samples - offset, uint32_t{8192});
-        for (uint32_t i = 0; i < batch; ++i) {
-            uint32_t src = (offset + i) * 2;
-            tmp[i * 2]     = static_cast<int16_t>((static_cast<int>(buf[src])     - 128) * 256);
-            tmp[i * 2 + 1] = static_cast<int16_t>((static_cast<int>(buf[src + 1]) - 128) * 256);
-        }
-        const uint32_t wrote = spc_ring_write(self->ring_, tmp, batch);
-        if (wrote != batch)
-            self->dropped_.fetch_add(batch - wrote, std::memory_order_relaxed);
-        offset += batch;
+void RtlSdrDevice::deliver(const unsigned char* buf, uint32_t count)
+{
+    const int64_t arrived = spc::clock::now_utc_ns(host_);
+    std::lock_guard lock(mutex_);
+    while (delivered_ - taken_ + count > RING_CAPACITY && !deliveries_.empty()) {
+        const uint64_t end = deliveries_.front().end;
+        dropped_.fetch_add(end - taken_, std::memory_order_relaxed);
+        taken_ = end;
+        deliveries_.pop_front();
     }
+    // unsigned 8-bit I/Q, whose middle is 127.5, to int16 levels of +-32640
+    constexpr uint64_t mask = uint64_t{RING_CAPACITY} * 2 - 1;
+    for (uint64_t i = 0; i < uint64_t{count} * 2; ++i)
+        ring_[(delivered_ * 2 + i) & mask] = static_cast<int16_t>((buf[i] * 2 - 255) * 128);
+    delivered_ += count;
+    deliveries_.push_back({delivered_, arrived, rate_hz_.load(std::memory_order_relaxed),
+                           center_hz_.load(std::memory_order_relaxed)});
 }
 
 void RtlSdrDevice::read_thread_fn()
 {
-    // rtlsdr_read_async blocks until rtlsdr_cancel_async is called
-    // buf_num=0 and buf_len=0 use library defaults
-    int ret = api_.ReadAsync(dev_, async_callback, this, 0, 0);
+    // rtlsdr_read_async blocks until rtlsdr_cancel_async is called; buf_num 0
+    // takes librtlsdr's count of buffers
+    int ret = api_.ReadAsync(dev_, async_callback, this, 0, buf_len_);
     if (ret != 0 && streaming_.load(std::memory_order_relaxed)) {
         // Error while we still wanted to stream = a real device fault (unplug /
         // I/O error): close() abandons the handle rather than poke a dead
@@ -414,8 +431,16 @@ void RtlSdrDevice::request_stop_streaming()
 bool RtlSdrDevice::start_streaming()
 {
     if (!dev_ || streaming_) return false;
-    spc_ring_reset(ring_);
+    {
+        std::lock_guard lock(mutex_);
+        taken_ = delivered_ = 0;
+        deliveries_.clear();
+    }
     dropped_.store(0, std::memory_order_relaxed);
+    // about 32 ms a delivery, in librtlsdr's units of 16 KiB; its default is
+    // 64 ms at 2 MS/s
+    const auto bytes = static_cast<uint32_t>(get_sample_rate() * 0.064);
+    buf_len_ = std::clamp((bytes + 8192u) / 16384u, 1u, 16u) * 16384u;
 
     if (api_.ResetBuffer(dev_) != 0) {
         SPC_LOG_ERROR(log_, "Failed to reset RTL-SDR buffer");
@@ -442,7 +467,10 @@ void RtlSdrDevice::stop_streaming()
     // async_status and make handle_events return NOT_FOUND — tripping a
     // librtlsdr use-after-free (see request_stop_streaming).
     streaming_.store(false, std::memory_order_release);
-    for (int i = 0; i < 250 && !read_exited_.load(std::memory_order_acquire); ++i)
+    // a deadline, since a 2 ms sleep lasts a timer tick, 15.6 ms on Windows
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!read_exited_.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (!read_exited_.load(std::memory_order_acquire) && dev_ && api_.CancelAsync)
         api_.CancelAsync(dev_);
@@ -451,9 +479,35 @@ void RtlSdrDevice::stop_streaming()
     SPC_LOG_INFO(log_, "RTL-SDR streaming stopped");
 }
 
-uint32_t RtlSdrDevice::read_iq(int16_t* buffer, uint32_t max_samples)
+uint32_t RtlSdrDevice::read_iq(int16_t* buffer, uint32_t max_samples, Taken* taken)
 {
-    return spc_ring_read(ring_, buffer, max_samples);
+    std::lock_guard lock(mutex_);
+    uint64_t count = std::min<uint64_t>(max_samples, delivered_ - taken_);
+    if (count == 0) return 0;
+    if (taken) {
+        // a delivery arrives as its last sample is taken
+        const Delivery& d = deliveries_.front();
+        const uint64_t left = d.end - taken_;
+        count = std::min(count, left);
+        taken->first_utc_ns = d.arrived_utc_ns;
+        if (d.rate_hz)
+            taken->first_utc_ns -= static_cast<int64_t>(static_cast<double>(left) * 1e9 / d.rate_hz);
+        taken->rate_hz = d.rate_hz;
+        taken->center_hz = d.center_hz;
+    }
+    constexpr uint64_t mask = uint64_t{RING_CAPACITY} * 2 - 1;
+    for (uint64_t i = 0; i < count * 2; ++i)
+        buffer[i] = ring_[(taken_ * 2 + i) & mask];
+    taken_ += count;
+    while (!deliveries_.empty() && deliveries_.front().end <= taken_)
+        deliveries_.pop_front();
+    return static_cast<uint32_t>(count);
+}
+
+uint32_t RtlSdrDevice::available() const
+{
+    std::lock_guard lock(mutex_);
+    return static_cast<uint32_t>(delivered_ - taken_);
 }
 
 } // namespace spc::rtlsdr

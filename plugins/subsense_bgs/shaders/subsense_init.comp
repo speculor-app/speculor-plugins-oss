@@ -18,7 +18,7 @@ layout(push_constant) uniform PushConstants {
     uint frame_number;
     int has_mask;
     int width4;             // ceil(width/4)
-    int pad0;
+    int pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
 } pc;
 
 // binding 0: input frame (packed bytes as uint32)
@@ -111,7 +111,7 @@ uint compute_lbsp_global(int x, int y, uint center_luma)
     {
         int nx = clamp(x + lbsp_offsets[i].x, 0, pc.width - 1);
         int ny = clamp(y + lbsp_offsets[i].y, 0, pc.height - 1);
-        int n_byte = (ny * pc.width + nx) * pc.num_channels;
+        int n_byte = (ny * pc.width + nx) * pc.pixel_bytes;
         uint n_luma = compute_luma(n_byte);
 
         int diff = int(center_luma) - int(n_luma);
@@ -132,7 +132,7 @@ void main()
     uint seed = pcg_hash(uint(pixel) ^ (pc.frame_number * 1337u));
 
     // read current pixel color
-    int base = pixel * pc.num_channels;
+    int base = pixel * pc.pixel_bytes;
     uint color[3];
     for (int c = 0; c < pc.num_channels; c++)
         color[c] = read_input_byte(base + c);

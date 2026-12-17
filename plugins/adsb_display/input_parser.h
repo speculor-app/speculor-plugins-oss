@@ -5,6 +5,7 @@
 
 #include <speculor/plugin.h>
 
+#include <optional>
 #include <vector>
 #include <cstdint>
 
@@ -27,7 +28,8 @@ void parse_enrichment_record(MapDisplayState* s, const SpcData* inputs,
 
 // Read the aircraft table (port 0) into a vector of AircraftViews, applying
 // enrichment-cache data and ICAO country lookup. Aircraft without a valid
-// position (lat==0 && lon==0) are dropped.
-std::vector<AircraftView> read_aircraft_data(MapDisplayState* s,
-                                             const SpcData* inputs,
-                                             uint32_t input_count);
+// position (lat==0 && lon==0) are dropped. Nothing when no table came, or one
+// without an address or a position.
+std::optional<std::vector<AircraftView>> read_aircraft_data(MapDisplayState* s,
+                                                            const SpcData* inputs,
+                                                            uint32_t input_count);

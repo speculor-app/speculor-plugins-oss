@@ -95,9 +95,9 @@ inline void render(adsb_draw::DrawList& list, int32_t font, int canvas_w, int ca
     };
 
     draw_button(geo.cancel_btn, "Cancel", theme.surface1, theme.text);
-    // BGR: red destructive accent
+    // red destructive accent
     draw_button(geo.delete_btn, "Delete",
-                cv::Scalar(60, 60, 220), cv::Scalar(255, 255, 255));
+                cv::Scalar(220, 60, 60), cv::Scalar(255, 255, 255));
 }
 
 } // namespace adsb_waypoint_delete

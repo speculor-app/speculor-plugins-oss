@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <utility>
 
 // Adjust the list-panel scroll so the row for icao is on-screen. No-op when
 // the icao isn't in the rendered subset (filter excluded it / list hidden).
@@ -226,6 +227,74 @@ static int handle_delete_confirm_event(MapDisplayState* s, const SpcUiInput* eve
     return 0;
 }
 
+// A left click at pixel (px_x, px_y): opens or closes what it is on.
+static void click(MapDisplayState* s, float px_x, float px_y,
+                  double zoom, double origin_tx, double origin_ty)
+{
+    uint32_t clicked_ac  = hit_test_aircraft(s, px_x, px_y);
+    int32_t  clicked_wp  = (clicked_ac != 0) ? -1
+                           : hit_test_waypoint(s, zoom, origin_tx, origin_ty,
+                                                px_x, px_y);
+    int32_t  clicked_ap  = (clicked_ac != 0 || clicked_wp >= 0)
+                           ? -1
+                           : hit_test_airport(s, px_x, px_y);
+    int32_t  clicked_as  = (clicked_ac != 0 || clicked_wp >= 0 || clicked_ap >= 0)
+                           ? -1
+                           : hit_test_airspace(s, zoom, origin_tx, origin_ty,
+                                                 px_x, px_y);
+    uint32_t current_ac = s->info_panel_icao.load(std::memory_order_relaxed);
+    int32_t  current_wp = s->info_panel_waypoint_idx.load(std::memory_order_relaxed);
+    int32_t  current_ap = s->info_panel_airport_idx.load(std::memory_order_relaxed);
+    int32_t  current_as = s->info_panel_airspace_idx.load(std::memory_order_relaxed);
+
+    // Precedence: aircraft > waypoint > airport > airspace.
+    // Waypoints beat reference layers because they're user-
+    // placed — clicking one is always intentional. Setting one
+    // panel always clears the others so only one shows at a time.
+    if (clicked_ac != 0) {
+        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_icao.store(
+            (clicked_ac == current_ac) ? 0 : clicked_ac,
+            std::memory_order_relaxed);
+    } else if (clicked_wp >= 0) {
+        s->info_panel_icao.store(0, std::memory_order_relaxed);
+        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_waypoint_idx.store(
+            (clicked_wp == current_wp) ? -1 : clicked_wp,
+            std::memory_order_relaxed);
+    } else if (clicked_ap >= 0) {
+        s->info_panel_icao.store(0, std::memory_order_relaxed);
+        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airport_idx.store(
+            (clicked_ap == current_ap) ? -1 : clicked_ap,
+            std::memory_order_relaxed);
+    } else if (clicked_as >= 0) {
+        s->info_panel_icao.store(0, std::memory_order_relaxed);
+        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airspace_idx.store(
+            (clicked_as == current_as) ? -1 : clicked_as,
+            std::memory_order_relaxed);
+    } else {
+        // empty click: dismiss all four
+        s->info_panel_icao.store(0, std::memory_order_relaxed);
+        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
+        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
+    }
+
+    // mirror aircraft selection into the right-side list so a
+    // map click highlights (and scrolls to) the same row a
+    // list click would have produced
+    uint32_t new_ac = s->info_panel_icao.load(std::memory_order_relaxed);
+    s->list_state.selected_icao = new_ac;
+    if (new_ac != 0) scroll_list_to_icao(s, new_ac);
+}
+
 int handle_event(MapDisplayState* s, const SpcUiInput* event)
 {
     // Modal short-circuit — owns all input until the user dismisses it.
@@ -241,15 +310,25 @@ int handle_event(MapDisplayState* s, const SpcUiInput* event)
     int w = p.width;
     int h = p.height;
 
-    // let overlay buttons register clicks (don't consume — map still needs the event)
-    s->map_buttons.handle_event(event);
+    const bool on_button = s->map_buttons.handle_event(event);
 
     // determine if cursor is over the list panel
     int map_w = s->last_map_w.load(std::memory_order_relaxed);
     float mx_px = event->mouse.x * w;
     bool over_panel = p.show_list && (mx_px >= map_w);
 
-    if (over_panel) {
+    // a release ends a press on the map wherever it comes, over the list too
+    if (event->type == SPC_UI_MOUSE_RELEASE && (event->mouse.button & SPC_MOUSE_BUTTON_LEFT)) {
+        const bool pressed = std::exchange(s->press_active, false);
+        const bool dragged = s->drag_active.exchange(false, std::memory_order_relaxed);
+        const float dx = (event->mouse.x - s->drag_start_x) * w;
+        const float dy = (event->mouse.y - s->drag_start_y) * h;
+        if (pressed && !dragged && dx * dx + dy * dy < 5.0f * 5.0f)
+            click(s, event->mouse.x * w, event->mouse.y * h, zoom, origin_tx, origin_ty);
+        return 0;
+    }
+
+    if (over_panel && !s->drag_active.load(std::memory_order_relaxed)) {
         int panel_x = map_w;
         int panel_w = w - map_w;
 
@@ -272,25 +351,23 @@ int handle_event(MapDisplayState* s, const SpcUiInput* event)
                                           std::memory_order_relaxed);
             }
             if (event->type == SPC_UI_MOUSE_PRESS && center_lat != 0.0) {
+                hold_view(s);
                 s->center_lat.store(center_lat, std::memory_order_relaxed);
                 s->center_lon.store(center_lon, std::memory_order_relaxed);
-                s->interactive_view.store(true, std::memory_order_relaxed);
             }
             return 0;
         }
     }
+    s->list_state.hovered_row_icao = 0;
 
     // ── map area event handling ───────────────────────────────────────
 
     switch (event->type) {
         case SPC_UI_MOUSE_PRESS:
-            if (event->mouse.button & SPC_MOUSE_BUTTON_LEFT) {
-                s->drag_active.store(true, std::memory_order_relaxed);
+            if ((event->mouse.button & SPC_MOUSE_BUTTON_LEFT) && !on_button) {
+                s->press_active = true;
                 s->drag_start_x = event->mouse.x;
                 s->drag_start_y = event->mouse.y;
-                s->drag_start_lat = s->center_lat.load(std::memory_order_relaxed);
-                s->drag_start_lon = s->center_lon.load(std::memory_order_relaxed);
-                s->interactive_view.store(true, std::memory_order_relaxed);
             }
             if (event->mouse.button & SPC_MOUSE_BUTTON_RIGHT) {
                 // Right-click: if there's a waypoint near the click, open the
@@ -321,6 +398,7 @@ int handle_event(MapDisplayState* s, const SpcUiInput* event)
                         s->delete_confirm_anchor_x = static_cast<float>(click_px_x);
                         s->delete_confirm_anchor_y = static_cast<float>(click_px_y);
                         // Drop any in-progress drag — the modal owns input now.
+                        s->press_active = false;
                         s->drag_active.store(false, std::memory_order_relaxed);
                         // Release-store so the renderer observes the anchor /
                         // name writes above when it reads idx with acquire.
@@ -356,98 +434,29 @@ int handle_event(MapDisplayState* s, const SpcUiInput* event)
             }
             return 0;
 
-        case SPC_UI_MOUSE_RELEASE:
-            if (event->mouse.button & SPC_MOUSE_BUTTON_LEFT) {
-                s->drag_active.store(false, std::memory_order_relaxed);
-
-                // detect click (release near press position = no drag)
-                float dx = event->mouse.x - s->drag_start_x;
-                float dy = event->mouse.y - s->drag_start_y;
-                float dist_px_sq = (dx * w) * (dx * w) + (dy * h) * (dy * h);
-                if (dist_px_sq < 5.0f * 5.0f) {
-                    float px_x = event->mouse.x * w;
-                    float px_y = event->mouse.y * h;
-                    uint32_t clicked_ac  = hit_test_aircraft(s, px_x, px_y);
-                    int32_t  clicked_wp  = (clicked_ac != 0) ? -1
-                                           : hit_test_waypoint(s, zoom, origin_tx, origin_ty,
-                                                                px_x, px_y);
-                    int32_t  clicked_ap  = (clicked_ac != 0 || clicked_wp >= 0)
-                                           ? -1
-                                           : hit_test_airport(s, px_x, px_y);
-                    int32_t  clicked_as  = (clicked_ac != 0 || clicked_wp >= 0 || clicked_ap >= 0)
-                                           ? -1
-                                           : hit_test_airspace(s, zoom, origin_tx, origin_ty,
-                                                                 px_x, px_y);
-                    uint32_t current_ac = s->info_panel_icao.load(std::memory_order_relaxed);
-                    int32_t  current_wp = s->info_panel_waypoint_idx.load(std::memory_order_relaxed);
-                    int32_t  current_ap = s->info_panel_airport_idx.load(std::memory_order_relaxed);
-                    int32_t  current_as = s->info_panel_airspace_idx.load(std::memory_order_relaxed);
-
-                    // Precedence: aircraft > waypoint > airport > airspace.
-                    // Waypoints beat reference layers because they're user-
-                    // placed — clicking one is always intentional. Setting one
-                    // panel always clears the others so only one shows at a time.
-                    if (clicked_ac != 0) {
-                        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_icao.store(
-                            (clicked_ac == current_ac) ? 0 : clicked_ac,
-                            std::memory_order_relaxed);
-                    } else if (clicked_wp >= 0) {
-                        s->info_panel_icao.store(0, std::memory_order_relaxed);
-                        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_waypoint_idx.store(
-                            (clicked_wp == current_wp) ? -1 : clicked_wp,
-                            std::memory_order_relaxed);
-                    } else if (clicked_ap >= 0) {
-                        s->info_panel_icao.store(0, std::memory_order_relaxed);
-                        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airport_idx.store(
-                            (clicked_ap == current_ap) ? -1 : clicked_ap,
-                            std::memory_order_relaxed);
-                    } else if (clicked_as >= 0) {
-                        s->info_panel_icao.store(0, std::memory_order_relaxed);
-                        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airspace_idx.store(
-                            (clicked_as == current_as) ? -1 : clicked_as,
-                            std::memory_order_relaxed);
-                    } else {
-                        // empty click: dismiss all four
-                        s->info_panel_icao.store(0, std::memory_order_relaxed);
-                        s->info_panel_waypoint_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airport_idx.store(-1, std::memory_order_relaxed);
-                        s->info_panel_airspace_idx.store(-1, std::memory_order_relaxed);
-                    }
-
-                    // mirror aircraft selection into the right-side list so a
-                    // map click highlights (and scrolls to) the same row a
-                    // list click would have produced
-                    uint32_t new_ac = s->info_panel_icao.load(std::memory_order_relaxed);
-                    s->list_state.selected_icao = new_ac;
-                    if (new_ac != 0) scroll_list_to_icao(s, new_ac);
-                }
-            }
-            return 0;
-
         case SPC_UI_MOUSE_MOVE: {
-            if (s->drag_active.load(std::memory_order_relaxed)) {
-                float dx_norm = event->mouse.x - s->drag_start_x;
-                float dy_norm = event->mouse.y - s->drag_start_y;
-                double dx_px = dx_norm * w;
-                double dy_px = dy_norm * h;
+            if (s->press_active) {
+                double dx_px = (event->mouse.x - s->drag_start_x) * w;
+                double dy_px = (event->mouse.y - s->drag_start_y) * h;
+                // a press becomes a drag once it moves past a click's reach
+                if (!s->drag_active.load(std::memory_order_relaxed)) {
+                    if (dx_px * dx_px + dy_px * dy_px < 5.0 * 5.0) return 0;
+                    const bool held = s->interactive_view.load(std::memory_order_acquire);
+                    s->drag_start_lat = (held ? s->center_lat : s->last_center_lat).load(std::memory_order_relaxed);
+                    s->drag_start_lon = (held ? s->center_lon : s->last_center_lon).load(std::memory_order_relaxed);
+                    hold_view(s);
+                    s->drag_active.store(true, std::memory_order_relaxed);
+                }
+                const double drag_zoom = s->zoom.load(std::memory_order_relaxed);
 
                 double dtx = dx_px / k_tile_size;
                 double dty = dy_px / k_tile_size;
 
-                double start_tx = lon_to_tile_x(s->drag_start_lon, zoom);
-                double start_ty = lat_to_tile_y(s->drag_start_lat, zoom);
+                double start_tx = lon_to_tile_x(s->drag_start_lon, drag_zoom);
+                double start_ty = lat_to_tile_y(s->drag_start_lat, drag_zoom);
 
-                double new_lon = tile_x_to_lon(start_tx - dtx, zoom);
-                double new_lat = tile_y_to_lat(start_ty - dty, zoom);
+                double new_lon = tile_x_to_lon(start_tx - dtx, drag_zoom);
+                double new_lat = tile_y_to_lat(start_ty - dty, drag_zoom);
 
                 new_lat = std::clamp(new_lat, -85.0, 85.0);
                 if (new_lon > 180.0) new_lon -= 360.0;
@@ -507,8 +516,8 @@ int handle_event(MapDisplayState* s, const SpcUiInput* event)
             s->center_lon.store(new_lon, std::memory_order_relaxed);
             s->center_lat.store(new_lat, std::memory_order_relaxed);
             s->zoom.store(static_cast<float>(new_zoom), std::memory_order_relaxed);
-            sync_radius_from_zoom(s, h);
-            s->interactive_view.store(true, std::memory_order_relaxed);
+            sync_radius_from_zoom(s, map_w, h);
+            s->interactive_view.store(true, std::memory_order_release);
             return 0;
         }
 

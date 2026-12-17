@@ -14,7 +14,7 @@ layout(push_constant) uniform PushConstants {
     uint frame_number;
     int has_mask;
     int width4;
-    int pad0;
+    int pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
 } pc;
 
 layout(std430, set = 0, binding = 4) readonly buffer WideMask { uint data[]; } wide_mask;
