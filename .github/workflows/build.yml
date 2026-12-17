@@ -46,7 +46,8 @@ jobs:
         run: |
           mkdir -p sdk/x
           if ls sdk/*.zip >/dev/null 2>&1; then
-            unzip -q sdk/*.zip -d sdk/x
+            # Windows' own tar (bsdtar) reads zip; the runner image has no unzip
+            /c/Windows/System32/tar.exe -xf sdk/*.zip -C sdk/x
           else
             tar -xzf sdk/*.tar.gz -C sdk/x
           fi
