@@ -399,6 +399,21 @@ void zoom_and_radius_on_the_sphere(const std::string& path)
           "zoom 9 gives the radius the map then reaches (" + std::to_string(radius) + " km)");
 }
 
+void a_narrow_view_gives_the_list_at_most_half(const std::string& path)
+{
+    std::printf("a view 320 wide\n");
+    Node n;
+    if (!n.open(path, {{"view_mode", 1}, {"center_lat", 10.0}, {"list_width", 150}}, nullptr, 320))
+        return check(false, "opens");
+    const bool radius_set = n.set("radius", 100.0);
+    const double zoom = n.get("zoom");
+    check(radius_set && close_to(zoom, zoom_for_radius(100.0, 10.0, 170), 1e-3),
+          "a list 150 wide leaves the map 170 (zoom " + std::to_string(zoom) + ")");
+    const bool wide_set = n.set("list_width", 220) && n.set("radius", 100.0);
+    check(wide_set && close_to(n.get("zoom"), zoom_for_radius(100.0, 10.0, 160), 1e-3),
+          "and one 220 wide takes half of it");
+}
+
 void the_view_is_given_once_at_start(const std::string& path)
 {
     std::printf("start\n");
@@ -752,6 +767,7 @@ int main(int argc, char** argv)
     its_frames_are_numbered_from_one(path);
     radius_stays_open_in_auto_view(path);
     zoom_and_radius_on_the_sphere(path);
+    a_narrow_view_gives_the_list_at_most_half(path);
     the_view_is_given_once_at_start(path);
     a_drag_starts_from_the_view_on_show(path);
     a_click_leaves_auto_view(path);

@@ -123,8 +123,8 @@ endif()
 
 # ── RTL-SDR sources streaming from a stand-in librtlsdr ──────────────
 # fake_rtlsdr is linked into the test as rtlsdr.dll / librtlsdr.so.0, so the
-# plugin's load of librtlsdr by name finds it already loaded. The two share a
-# folder of their own, away from the real rtlsdr.dll and the other tests.
+# plugin's load of librtlsdr by name finds it already loaded. The tests share a
+# folder of their own with it, away from the real rtlsdr.dll and the other tests.
 set(_rtl "")
 foreach(_p rtl_sdr nesdr)
     if(TARGET ${_p})
@@ -132,7 +132,7 @@ foreach(_p rtl_sdr nesdr)
     endif()
 endforeach()
 
-if(_rtl)
+if(_rtl OR TARGET kraken_sdr)
     set(_fake_dir ${CMAKE_CURRENT_BINARY_DIR}/fake_rtlsdr)
     add_library(fake_rtlsdr SHARED fake_rtlsdr.cpp)
     target_compile_definitions(fake_rtlsdr PRIVATE FAKE_RTLSDR_BUILD)
@@ -142,6 +142,9 @@ if(_rtl)
         RUNTIME_OUTPUT_DIRECTORY ${_fake_dir}
         LIBRARY_OUTPUT_DIRECTORY ${_fake_dir}
     )
+endif()
+
+if(_rtl)
     spc_add_plugin_test(spc_sdr_stream
         SOURCES rtl_sdr_stream_runner.cpp
         PLUGINS ${_rtl}
@@ -153,6 +156,19 @@ if(_rtl)
         set_tests_properties(stream.${_p} PROPERTIES TIMEOUT 120)
     endforeach()
     message(STATUS "[tests] stream registered for: ${_rtl}")
+endif()
+
+# the five receivers of a KrakenSDR, open at once
+if(TARGET kraken_sdr)
+    spc_add_plugin_test(spc_kraken_stream
+        SOURCES kraken_sdr_stream_runner.cpp
+        PLUGINS kraken_sdr
+    )
+    target_link_libraries(spc_kraken_stream PRIVATE fake_rtlsdr)
+    set_target_properties(spc_kraken_stream PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
+    add_test(NAME stream.kraken_sdr COMMAND spc_kraken_stream $<TARGET_FILE:kraken_sdr>)
+    set_tests_properties(stream.kraken_sdr PROPERTIES TIMEOUT 120)
+    message(STATUS "[tests] stream registered for: kraken_sdr")
 endif()
 
 # ── nesdr: the per-model capability table ────────────────────────────

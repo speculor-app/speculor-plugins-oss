@@ -243,7 +243,7 @@ static void destroy_instance(SpcPluginInstance* inst)
 
 static int map_width(const Params& p)
 {
-    return p.show_list ? p.width - std::clamp(p.list_width, 200, p.width / 2) : p.width;
+    return p.show_list ? p.width - std::min(p.list_width, p.width / 2) : p.width;
 }
 
 // The user pans and zooms on the map itself, and zoom and radius each rewrite

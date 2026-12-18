@@ -1,9 +1,9 @@
 #include "rtl_sdr_device.h"
 #include <speculor/sdr_source_helpers.h>
 #include <speculor/sdr_params.h>
-#include <spc_clock.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -100,6 +100,7 @@ struct KrakenSdrState {
     int32_t dithering = 0;            // off: the SDM drifts each tuner's phase independently
     int32_t agc_enabled = 0;          // off by default: coherent capture wants manual gain
     float   gain_db = 30.0f;          // universal manual gain, snapped to a hw step
+    std::atomic<int> gain_step{0};    // the manual gain the tuners were last set to, tenths of a dB
     float   cal_gain_db = -1.0f;      // gain while the noise source is on; -1 = auto (per band)
     int32_t freq_correction = 0;      // PPM (single shared TCXO)
 
@@ -329,6 +330,7 @@ static void apply_gain_all(KrakenSdrState* s)
     for_each_tuner_parallel(s, [target](int, spc::rtlsdr::RtlSdrDevice* d) {
         d->set_tuner_gain(target);
     });
+    s->gain_step.store(target, std::memory_order_relaxed);
 }
 
 // heimdall's per-band calibration gain (hw_controller.py cal_gain_table,
@@ -365,6 +367,7 @@ static void enter_cal_gain(KrakenSdrState* s)
         d->set_tuner_gain_mode(true);
         ok[k] = d->set_tuner_gain(target);
     });
+    s->gain_step.store(target, std::memory_order_relaxed);
     bool all_ok = true;
     for (int k = 0; k < NUM_CH; ++k) {
         if (ok[k]) continue;
@@ -552,7 +555,7 @@ static int start(SpcPluginInstance* inst)
     // open all five tuners; coherence requires the whole array, so a partial
     // open is a hard failure
     for (int k = 0; k < NUM_CH; ++k) {
-        s->devices[k] = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log);
+        s->devices[k] = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
         if (!s->devices[k]->open(idx[k])) {
             SPC_LOG_ERROR(&s->host.cached_log, "KrakenSDR: failed to open channel %d", k);
             close_all(s);
@@ -694,7 +697,7 @@ static bool reopen_channel(KrakenSdrState* s, int k)
     uint32_t idx[NUM_CH];
     if (!detect_kraken(s->relax_serial_match != 0, idx, &s->host.cached_log)) return false;
 
-    auto dev = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log);
+    auto dev = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
     if (!dev->open(idx[k])) return false;
 
     // same bring-up order as start(): rate, dithering before the tune, tune,
@@ -914,16 +917,24 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
         return 0;
     }
 
-    auto ts = spc::clock::now_utc_ns(s->host);
-
+    // The first channel read times the block for all five, whose samples were
+    // taken together. Equal blocks keep the channels aligned, so a block may
+    // run on into the next delivery.
+    spc::rtlsdr::RtlSdrDevice::Taken taken;
+    bool timed = false;
+    SpcTable* outs[NUM_CH];
     for (int k = 0; k < NUM_CH; ++k) {
         SpcTable* out = s->host.table(static_cast<uint32_t>(k), BATCH_SIZE);
         if (!out) return -1;
+        outs[k] = out;
         if (s->zero_fill[k]) {
             std::memset(out->data, 0,
                         static_cast<size_t>(BATCH_SIZE) * sizeof(int16_t) * 2);
         } else {
-            s->devices[k]->read_iq(reinterpret_cast<int16_t*>(out->data), BATCH_SIZE);
+            auto* iq = reinterpret_cast<int16_t*>(out->data);
+            const uint32_t got = s->devices[k]->read_iq(iq, BATCH_SIZE, timed ? nullptr : &taken);
+            timed = true;
+            if (got < BATCH_SIZE) s->devices[k]->read_iq(iq + size_t{2} * got, BATCH_SIZE - got);
             s->read_last[k] = true;
 
             // strided rail scan: every 16th sample (I and Q), ~4k checks per
@@ -941,25 +952,28 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
                 s->rail_seen[k] += BATCH_SIZE / 16;
             }
         }
-
-        // shared metadata + shared sequence/timestamp so a downstream
-        // correlator can pair reference/surveillance samples of the same block
-        spc::sdr::set_iq_metadata(
-            *out,
-            s->actual_sample_rate,
-            static_cast<double>(s->center_freq),
-            s->actual_sample_rate,                                   // bandwidth ≈ sample rate
-            s->agc_enabled ? 0.0 : static_cast<double>(s->gain_db),
-            s->agc_enabled != 0,
-            8,                                                       // RTL native bit depth
-            s->block_index,
-            ts);
-
-        outputs[k].type = SPC_DATA_SIGNAL;
-        outputs[k].table = out;
     }
 
+    // shared metadata + shared sequence/timestamp so a downstream
+    // correlator can pair reference/surveillance samples of the same block
+    const double rate = taken.rate_hz;
+    const bool agc = s->agc_enabled && !s->cal_gain_active;
     ++s->block_index;
+    for (int k = 0; k < NUM_CH; ++k) {
+        spc::sdr::set_iq_metadata(
+            *outs[k],
+            rate,
+            static_cast<double>(taken.center_hz),
+            s->bandwidth > 0 ? std::min(rate, static_cast<double>(s->bandwidth)) : rate,
+            agc ? SPC_UNSET_GAIN : s->gain_step.load(std::memory_order_relaxed) / 10.0,
+            agc,
+            8,                                                       // RTL native bit depth
+            s->block_index,
+            taken.first_utc_ns);
+
+        outputs[k].type = SPC_DATA_SIGNAL;
+        outputs[k].table = outs[k];
+    }
 
     // 60 s rail report: the number that decides whether the operating gain is
     // right. A clean array reads 0.00% everywhere; anything ≥ ~1% means the

@@ -74,7 +74,12 @@ in the block metadata) and forces a recalibration automatically.
 Five signal ports `iq_ch0 … iq_ch4`, each `{i:int16, q:int16}` (interleaved I/Q, one
 record per complex sample). Per-block metadata carries `sample_rate_hz`,
 `center_freq_hz`, `bandwidth_hz`, `gain_db`, `agc_enabled`, `bit_depth` (8, RTL
-native), and the shared `sequence` / `timestamp_ns`.
+native), and the shared `sequence` / `timestamp_ns`. The rate and centre are
+what the receivers reported for the block's first sample, the bandwidth is the
+IF filter's where it is narrower than the rate, and the gain is the tuners'
+step, the calibration gain while the noise source is on. Blocks are counted
+from 1, and `timestamp_ns` is when the first sample was taken, on the host's
+clock.
 
 ## Device detection
 

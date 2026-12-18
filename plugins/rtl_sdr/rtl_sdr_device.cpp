@@ -163,6 +163,28 @@ std::vector<RtlSdrDeviceInfo> RtlSdrDevice::enumerate()
     return result;
 }
 
+const RtlSdrDeviceInfo* RtlSdrDevice::find(const std::string& id, uint32_t index,
+                                           const std::vector<RtlSdrDeviceInfo>& found)
+{
+    if (id.empty()) {
+        for (const auto& f : found)
+            if (f.index == index) return &f;
+        return nullptr;
+    }
+    const auto at = id.rfind('@');
+    const std::string serial = at == std::string::npos ? "" : id.substr(0, at);
+    const RtlSdrDeviceInfo* only = nullptr;
+    int same = 0;
+    for (const auto& f : found) {
+        if (id == std::string(f.serial) + "@" + std::to_string(f.index)) return &f;
+        if (!serial.empty() && serial == f.serial) {
+            only = &f;
+            ++same;
+        }
+    }
+    return same == 1 ? only : nullptr;
+}
+
 // ── lifecycle ───────────────────────────────────────────────────────
 
 bool RtlSdrDevice::open(uint32_t device_index)
