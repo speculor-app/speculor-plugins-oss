@@ -1,7 +1,7 @@
 // The RTL-SDR sources streaming from a stand-in librtlsdr (fake_rtlsdr.h): the
 // receiver they open, what a block of samples holds and says of itself, and
-// what a node that falls behind loses. Finding the receiver again by its id and
-// knowing a V4 are rtl_sdr's; nesdr finds it by its index and goes by its model.
+// what a node that falls behind loses. Both find the receiver again by its id;
+// knowing a V4 is rtl_sdr's, as nesdr goes by its model.
 
 #include "fake_rtlsdr.h"
 
@@ -124,7 +124,13 @@ void the_receiver_chosen(PluginUnderTest& plugin)
     check(plugin.start() == 0, "starts after the two receivers swapped ports");
     check(fake_rtlsdr_opened() == 0, "opens the receiver chosen, by its serial");
     plugin.destroy();
+}
 
+void a_v4(PluginUnderTest& plugin)
+{
+    const FakeReceiver v3_then_v4[] = {{"RTL2838UHIDIR", "00000001"}, {"Blog V4", "00000002"}};
+
+    FakeHost host;
     fake_rtlsdr_set_receivers(v3_then_v4, 2);
     check(make_node(plugin, host, 2, 10'000'000), "a V4 chosen, tuned to 10 MHz");
     check(plugin.start() == 0, "starts");
@@ -240,7 +246,8 @@ int main(int argc, char** argv)
     const bool rtl_sdr = d && std::strcmp(d->id, "rtl_sdr") == 0;
     std::printf("plugin: %s\n", d ? d->id : "<no descriptor>");
 
-    if (rtl_sdr) the_receiver_chosen(plugin);
+    the_receiver_chosen(plugin);
+    if (rtl_sdr) a_v4(plugin);
     the_samples(plugin);
 
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);

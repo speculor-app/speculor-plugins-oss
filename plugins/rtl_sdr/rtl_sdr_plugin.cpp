@@ -423,33 +423,6 @@ static int list_options(uint32_t param, const SpcValue*, int refresh,
 
 // ── streaming ───────────────────────────────────────────────────────
 
-// The receiver the device choice names among those found now: by its id, else
-// by the serial in its id where no other receiver has it, as of one moved to
-// another port; by the scan it was chosen from where it has no id.
-static const spc::rtlsdr::RtlSdrDeviceInfo* find_chosen(
-    const RtlSdrState* s, const std::vector<spc::rtlsdr::RtlSdrDeviceInfo>& found)
-{
-    if (s->device_id.empty()) {
-        if (s->device_idx >= g_registry.count) return nullptr;
-        const uint32_t index = g_registry.device_indices[s->device_idx];
-        for (const auto& f : found)
-            if (f.index == index) return &f;
-        return nullptr;
-    }
-    const auto at = s->device_id.rfind('@');
-    const std::string serial = at == std::string::npos ? "" : s->device_id.substr(0, at);
-    const spc::rtlsdr::RtlSdrDeviceInfo* only = nullptr;
-    int same = 0;
-    for (const auto& f : found) {
-        if (s->device_id == std::string(f.serial) + "@" + std::to_string(f.index)) return &f;
-        if (!serial.empty() && serial == f.serial) {
-            only = &f;
-            ++same;
-        }
-    }
-    return same == 1 ? only : nullptr;
-}
-
 static int start(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
@@ -469,7 +442,9 @@ static int start(SpcPluginInstance* inst)
     }
 
     const auto found = spc::rtlsdr::RtlSdrDevice::enumerate();
-    const auto* chosen = find_chosen(s, found);
+    const uint32_t listed = s->device_idx < g_registry.count
+                                ? g_registry.device_indices[s->device_idx] : UINT32_MAX;
+    const auto* chosen = spc::rtlsdr::RtlSdrDevice::find(s->device_id, listed, found);
     if (!chosen) {
         SPC_LOG_ERROR(&s->host.cached_log,
                       "RTL-SDR: the saved device is not connected — rescan and select one");

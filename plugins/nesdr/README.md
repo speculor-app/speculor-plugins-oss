@@ -75,6 +75,10 @@ it, so pick one. This plugin lists every RTL2832U device rather than filtering
 to NooElec: Mini and Nano bodies frequently ship with stock Realtek EEPROM
 strings, and a strict filter would show those owners an empty list.
 
+At start the plugin looks for the chosen receiver again by its serial, so one
+moved to another USB port is still the one opened. Receivers that share a
+serial are told apart only by the port they were listed on.
+
 The profile is resolved in three steps:
 
 1. **At scan**, from the USB manufacturer/product strings — all that is

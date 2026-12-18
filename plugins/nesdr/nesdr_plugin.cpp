@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 
 using spc::nesdr::BiasTee;
@@ -103,6 +104,7 @@ struct NesdrState {
 
     // Device
     int32_t device_idx = 0;
+    std::string device_id;  // the choice's id: the receiver's serial and its index when listed
 
     // Tuning
     int32_t center_freq = 100000000;
@@ -513,8 +515,12 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
     auto* dev = s->device.get();
     bool live = dev && dev->is_open();
 
-    if (spc::try_set_enum(name, value, "device", s->device_idx)
-        || spc::try_set_enum(name, value, "model", s->model_idx)) {
+    const bool device = spc::try_set_enum(name, value, "device", s->device_idx);
+    if (device) {
+        const auto& e = value->enum_val;
+        s->device_id = e.value >= 0 && e.value < SPC_PARAM_ENUM_MAX ? e.ids[e.value] : "";
+    }
+    if (device || spc::try_set_enum(name, value, "model", s->model_idx)) {
         // Only meaningful while stopped: the profile decides what start()
         // programs. Refresh the pre-open resolution so the parameter gating
         // updates immediately in the UI.
@@ -691,10 +697,13 @@ static int list_options(uint32_t param, const SpcValue*, int refresh,
 // Settle the profile against the opened device. The tuner read is
 // authoritative for capabilities — it reads the silicon rather than a string
 // that rtl_eeprom can rewrite — so a disagreement is reported and the tuner
-// wins, unless the user pinned a model by hand.
-static void confirm_profile(NesdrState* s)
+// wins, unless the user pinned a model by hand. `by_usb`: the model the opened
+// receiver's USB strings name, if any; the scan may have listed another there.
+static void confirm_profile(NesdrState* s, const ModelCaps* by_usb)
 {
-    const ModelCaps* pre = pre_open_profile(s);
+    const ModelCaps* pre = s->model_idx > 0 ? pre_open_profile(s)
+                           : by_usb         ? by_usb
+                                            : spc::nesdr::model_at(0);
     const ModelCaps* by_tuner = spc::nesdr::resolve_by_tuner(s->device->get_tuner_type());
 
     s->profile = pre;
@@ -740,28 +749,28 @@ static int start(SpcPluginInstance* inst)
         return 0;
     }
 
-    // A project restores its saved device by appending the option it recorded
-    // when nothing in the current scan matches, so the index can point past
-    // everything this registry knows — there is no hardware index behind it.
-    if (s->device_idx >= g_registry.count) {
-        SPC_LOG_ERROR(&s->host.cached_log,
-                      "NESDR: the saved device is not connected — rescan and select one");
-        return -1;
-    }
-
     if (!spc::rtlsdr::RtlSdrDevice::is_api_loaded()) {
         SPC_LOG_ERROR(&s->host.cached_log, "rtlsdr library not available");
         return -1;
     }
 
-    uint32_t hw_index = g_registry.device_indices[s->device_idx];
+    const auto found = spc::rtlsdr::RtlSdrDevice::enumerate();
+    const uint32_t listed = s->device_idx < g_registry.count
+                                ? g_registry.device_indices[s->device_idx] : UINT32_MAX;
+    const auto* chosen = spc::rtlsdr::RtlSdrDevice::find(s->device_id, listed, found);
+    if (!chosen) {
+        SPC_LOG_ERROR(&s->host.cached_log,
+                      "NESDR: the saved device is not connected — rescan and select one");
+        return -1;
+    }
+
     s->device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
-    if (!s->device->open(hw_index)) {
+    if (!s->device->open(chosen->index)) {
         s->device.reset();
         return -1;
     }
 
-    confirm_profile(s);
+    confirm_profile(s, spc::nesdr::resolve_by_usb(chosen->manufacturer, chosen->product));
     show_profile(s);
     const ModelCaps* p = s->profile;
 

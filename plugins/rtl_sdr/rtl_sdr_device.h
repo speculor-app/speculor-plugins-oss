@@ -175,6 +175,13 @@ public:
     // enumeration
     static std::vector<RtlSdrDeviceInfo> enumerate();
 
+    // The receiver a device choice names among those found now: by its id
+    // ("serial@index", as a scan lists it), else by the serial in it where no
+    // other receiver has it, as of one moved to another port; by `index`
+    // where the choice has no id. Null when none is.
+    static const RtlSdrDeviceInfo* find(const std::string& id, uint32_t index,
+                                        const std::vector<RtlSdrDeviceInfo>& found);
+
     // V3/V4 detection based on product string
     [[nodiscard]] bool is_v4() const { return is_v4_; }
 
