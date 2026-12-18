@@ -11,6 +11,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The speculor-sdk release workflow starts this on main once a new bundle is
+  # published, so a break the new SDK brings shows on release day.
   workflow_dispatch:
 
 permissions:
