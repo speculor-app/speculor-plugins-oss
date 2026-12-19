@@ -17,14 +17,16 @@ struct SubsensePushConstants
     int32_t height;
     int32_t num_channels;       // 1 or 3
     int32_t bg_samples;
-    int32_t color_threshold;    // color distance threshold
-    int32_t desc_threshold;     // LBSP hamming distance threshold
+    float initial_color_threshold;
+    int32_t initial_desc_threshold;
     int32_t required_matches;   // min matches to classify as background
-    int32_t learning_rate;      // 1/N update probability (e.g. 16 = 1/16)
+    float learning_rate_lower;
+    float learning_rate_upper;
     uint32_t sequence;          // frame counter
     int32_t has_mask;           // 1 if detection mask is provided
-    int32_t width4;             // ceil(width/4)
     int32_t pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
+    uint32_t plane;             // set by the pipeline: width * height rounded up to 4
+    uint32_t model_frames;      // set by the pipeline: frames before this one, counted up to 5
 };
 
 // manages Vulkan compute pipelines and GPU buffers for SuBSENSE BGS
@@ -40,7 +42,8 @@ public:
     // initialize GPU resources (pipelines, descriptors)
     bool init(VulkanContext& ctx);
 
-    // prepare buffers for given frame dimensions (re-allocates if changed)
+    // prepare buffers for given frame dimensions (re-allocates if changed);
+    // false too when a buffer of the model is past what the device can bind.
     // From record_gpu pass the node's SpcGpuPass: what a resize replaces is
     // then freed once no frame in flight uses it.
     bool prepare(VulkanContext& ctx, uint32_t width, uint32_t height,
@@ -48,7 +51,7 @@ public:
                  SpcGpuPass* pass = nullptr);
 
     // Engine-driven coalesced-submit init pass (first frame — fills background
-    // model). Records upload + barrier + init dispatch into the supplied
+    // model). Records upload + barrier + the init passes into the supplied
     // secondary so the read of gpu_input is properly ordered after upstream
     // writes via the engine's inter-member barrier. Flips model_initialized_
     // on success.
@@ -116,9 +119,11 @@ private:
     VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
     VkPipeline init_pipeline_ = VK_NULL_HANDLE;
     VkPipeline process_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline update_pipeline_ = VK_NULL_HANDLE;
     VkPipeline pack_mask_pipeline_ = VK_NULL_HANDLE;  // wide uint32 -> packed GRAY8
     VkShaderEXT init_shader_ = VK_NULL_HANDLE;
     VkShaderEXT process_shader_ = VK_NULL_HANDLE;
+    VkShaderEXT update_shader_ = VK_NULL_HANDLE;
     VkShaderEXT pack_mask_shader_ = VK_NULL_HANDLE;
 
     // 5 buffers: input, bg_colors, bg_descs, detect_mask, output.
@@ -137,10 +142,19 @@ private:
     VkBuffer packed_mask_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory packed_mask_mem_ = VK_NULL_HANDLE;
 
+    // binding 6: each pixel's thresholds, learning rate and foreground history
+    VkBuffer state_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory state_mem_ = VK_NULL_HANDLE;
+    // binding 7: what a frame's first pass hands its second
+    VkBuffer scratch_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory scratch_mem_ = VK_NULL_HANDLE;
+
+    static constexpr int NUM_BINDINGS = 8;
+
     // push descriptor buffer cache. Bindings 0 (input) and 4 (output) are
     // engine-ring slots re-pointed per frame; the rest are stable.
-    VkBuffer push_bufs_[NUM_BUFFERS + 1] = {};
-    VkDeviceSize push_sizes_[NUM_BUFFERS + 1] = {};
+    VkBuffer push_bufs_[NUM_BINDINGS] = {};
+    VkDeviceSize push_sizes_[NUM_BINDINGS] = {};
 
     // staging buffer for the optional detect_mask (host-visible, mapped). The
     // input upload + output download staging are now engine-owned ring slots.
@@ -157,7 +171,11 @@ private:
     VkDeviceSize mask_bytes_ = 0;       // detection mask / output mask
     VkDeviceSize bg_color_bytes_ = 0;   // bg color model size
     VkDeviceSize bg_desc_bytes_ = 0;    // bg descriptor model size
+    VkDeviceSize state_bytes_ = 0;
+    VkDeviceSize scratch_bytes_ = 0;
     uint32_t pixel_count_ = 0;
+    uint32_t plane_ = 0;
+    uint32_t model_frames_ = 0;
     bool use_wide_layout_ = false;
     bool initialized_ = false;
     bool model_initialized_ = false;

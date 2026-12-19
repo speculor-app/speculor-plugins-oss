@@ -1,167 +1,101 @@
 #version 450
 
-// SuBSENSE background model initialization shader
-// Fills N background samples per pixel from first frame + small random noise
-// Computes initial LBSP descriptor per sample using luminance
+// SuBSENSE, the model's first frame, second pass: each of a pixel's samples
+// takes the colour and the descriptors (subsense_process.comp described the
+// frame) of a place up to two pixels away. A thread owns four pixels: with
+// planes rounded up to 4, every word of the samples it writes is its own.
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
     int width;
     int height;
     int num_channels;       // 1 or 3
     int bg_samples;
-    int color_threshold;
-    int desc_threshold;
+    float initial_color_threshold;
+    int initial_desc_threshold;
     int required_matches;
-    int learning_rate;
-    uint frame_number;
+    float learning_rate_lower;
+    float learning_rate_upper;
+    uint sequence;
     int has_mask;
-    int width4;             // ceil(width/4)
     int pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
+    uint plane;             // width * height rounded up to 4
+    uint model_frames;      // frames the model saw before this one, counted up to 5
 } pc;
 
-// binding 0: input frame (packed bytes as uint32)
-layout(std430, set = 0, binding = 0) readonly buffer InputFrame {
-    uint data[];
-} input_frame;
+layout(std430, set = 0, binding = 0) readonly buffer InputFrame { uint data[]; } input_frame;
+layout(std430, set = 0, binding = 1) buffer BgColors { uint data[]; } bg_colors;
+layout(std430, set = 0, binding = 2) buffer BgDescs { uint data[]; } bg_descs;
+layout(std430, set = 0, binding = 7) readonly buffer Scratch { uint data[]; } scratch;
 
-// binding 1: background color samples — N * pixels * channels bytes packed as uint32
-layout(std430, set = 0, binding = 1) buffer BgColors {
-    uint data[];
-} bg_colors;
-
-// binding 2: background LBSP descriptors — N * pixels uint16 packed as uint32
-layout(std430, set = 0, binding = 2) buffer BgDescs {
-    uint data[];
-} bg_descs;
-
-// binding 3: detection mask (packed bytes)
-layout(std430, set = 0, binding = 3) readonly buffer DetectMask {
-    uint data[];
-} detect_mask;
-
-// binding 4: output mask (packed bytes)
-layout(std430, set = 0, binding = 4) writeonly buffer OutputMask {
-    uint data[];
-} output_mask;
-
-// PCG hash for pseudo-random numbers
-uint pcg_hash(uint seed)
+uint input_byte(uint i)
 {
-    uint state = seed * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
+    return (input_frame.data[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
 }
 
-// read one byte from input frame
-uint read_input_byte(int idx)
+void put_colour(uint i, uint v)
 {
-    return (input_frame.data[idx >> 2] >> ((idx & 3) * 8)) & 0xFFu;
+    uint w = i >> 2u;
+    uint shift = (i & 3u) * 8u;
+    bg_colors.data[w] = (bg_colors.data[w] & ~(0xFFu << shift)) | (v << shift);
 }
 
-// write one byte to bg_colors (atomic for packed access)
-void write_bg_byte(int idx, uint val)
+void put_desc(uint i, uint v)
 {
-    uint word_idx = uint(idx) >> 2u;
-    uint byte_idx = uint(idx) & 3u;
-    uint shift = byte_idx * 8u;
-    atomicAnd(bg_colors.data[word_idx], ~(0xFFu << shift));
-    atomicOr(bg_colors.data[word_idx], (val & 0xFFu) << shift);
+    uint w = i >> 1u;
+    uint shift = (i & 1u) * 16u;
+    bg_descs.data[w] = (bg_descs.data[w] & ~(0xFFFFu << shift)) | (v << shift);
 }
 
-// write one uint16 descriptor to bg_descs (atomic for packed access)
-void write_bg_desc(int idx, uint val)
+// sample k of pixel q takes pixel p's colour and descriptors
+void store(uint q, uint k, uint p)
 {
-    uint word_idx = uint(idx) >> 1u;
-    uint half_idx = uint(idx) & 1u;
-    uint shift = half_idx * 16u;
-    atomicAnd(bg_descs.data[word_idx], ~(0xFFFFu << shift));
-    atomicOr(bg_descs.data[word_idx], (val & 0xFFFFu) << shift);
-}
-
-// compute luminance from pixel at given byte offset
-uint compute_luma(int byte_offset)
-{
-    if (pc.num_channels == 1)
-        return read_input_byte(byte_offset);
-
-    uint r = read_input_byte(byte_offset);
-    uint g = read_input_byte(byte_offset + 1);
-    uint b = read_input_byte(byte_offset + 2);
-    return (r * 77u + g * 150u + b * 29u) >> 8u;
-}
-
-// LBSP 16 comparison offsets (cross/diamond pattern in 5x5 neighborhood)
-const ivec2 lbsp_offsets[16] = ivec2[16](
-    ivec2(-1, -2), ivec2( 0, -2), ivec2( 1, -2),
-    ivec2(-2, -1), ivec2(-1, -1), ivec2( 0, -1), ivec2( 1, -1), ivec2( 2, -1),
-    ivec2(-2,  0), ivec2(-1,  0), ivec2( 1,  0), ivec2( 2,  0),
-    ivec2(-1,  1), ivec2( 0,  1), ivec2( 1,  1),
-    ivec2( 0,  2)
-);
-
-// compute LBSP descriptor for a pixel using global memory reads
-uint compute_lbsp_global(int x, int y, uint center_luma)
-{
-    uint desc = 0u;
-    int lbsp_thresh = pc.desc_threshold * 4; // internal LBSP threshold
-
-    for (int i = 0; i < 16; i++)
-    {
-        int nx = clamp(x + lbsp_offsets[i].x, 0, pc.width - 1);
-        int ny = clamp(y + lbsp_offsets[i].y, 0, pc.height - 1);
-        int n_byte = (ny * pc.width + nx) * pc.pixel_bytes;
-        uint n_luma = compute_luma(n_byte);
-
-        int diff = int(center_luma) - int(n_luma);
-        if (diff < 0) diff = -diff;
-        if (diff <= lbsp_thresh)
-            desc |= (1u << uint(i));
+    uint i = (k * pc.plane + q) * uint(pc.num_channels);
+    uint b = p * uint(pc.pixel_bytes);
+    uint d01 = scratch.data[p];
+    put_colour(i, input_byte(b));
+    put_desc(i, d01 & 0xFFFFu);
+    if (pc.num_channels == 3) {
+        put_colour(i + 1u, input_byte(b + 1u));
+        put_colour(i + 2u, input_byte(b + 2u));
+        put_desc(i + 1u, d01 >> 16u);
+        put_desc(i + 2u, scratch.data[pc.plane + p] & 0xFFFFu);
     }
-    return desc;
+}
+
+uint pcg(uint v)
+{
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+uint rng;
+
+uint below(uint n)
+{
+    rng = rng * 747796405u + 2891336453u;
+    uint w = ((rng >> ((rng >> 28u) + 4u)) ^ rng) * 277803737u;
+    uint hi, lo;
+    umulExtended((w >> 22u) ^ w, n, hi, lo);
+    return hi;
 }
 
 void main()
 {
-    int x = int(gl_GlobalInvocationID.x);
-    int y = int(gl_GlobalInvocationID.y);
-    if (x >= pc.width || y >= pc.height) return;
-
-    int pixel = y * pc.width + x;
-    uint seed = pcg_hash(uint(pixel) ^ (pc.frame_number * 1337u));
-
-    // read current pixel color
-    int base = pixel * pc.pixel_bytes;
-    uint color[3];
-    for (int c = 0; c < pc.num_channels; c++)
-        color[c] = read_input_byte(base + c);
-
-    // compute luminance and LBSP for center pixel
-    uint center_luma = compute_luma(base);
-    uint center_desc = compute_lbsp_global(x, y, center_luma);
-
-    // elements per sample plane (color)
-    int color_plane = pc.width * pc.height * pc.num_channels;
-    // elements per sample plane (descriptors)
-    int desc_plane = pc.width * pc.height;
-
-    // fill all N background samples
-    for (int s = 0; s < pc.bg_samples; s++)
-    {
-        seed = pcg_hash(seed);
-        int bg_color_base = s * color_plane + pixel * pc.num_channels;
-
-        for (int c = 0; c < pc.num_channels; c++)
-        {
-            seed = pcg_hash(seed);
-            int noise = int(seed % 7u) - 3; // -3 to +3
-            uint val = uint(clamp(int(color[c]) + noise, 0, 255));
-            write_bg_byte(bg_color_base + c, val);
+    uint group = gl_GlobalInvocationID.x;
+    uint np = uint(pc.width) * uint(pc.height);
+    if (group * 4u >= np) return;
+    for (uint j = 0u; j < 4u && group * 4u + j < np; ++j) {
+        uint q = group * 4u + j;
+        int qx = int(q % uint(pc.width));
+        int qy = int(q / uint(pc.width));
+        rng = pcg(q ^ pcg(pc.sequence));
+        for (uint k = 0u; k < uint(pc.bg_samples); ++k) {
+            int jy = clamp(qy + int(below(5u)) - 2, 0, pc.height - 1);
+            int jx = clamp(qx + int(below(5u)) - 2, 0, pc.width - 1);
+            store(q, k, uint(jy) * uint(pc.width) + uint(jx));
         }
-
-        // store LBSP descriptor for this sample
-        int desc_idx = s * desc_plane + pixel;
-        write_bg_desc(desc_idx, center_desc);
     }
 }
