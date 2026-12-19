@@ -87,8 +87,8 @@ Six tiers, each registered per plugin so a failure names the plugin:
 |---|---|---|
 | `conformance.<plugin>` | `conformance_runner.cpp` | every plugin — loadable, ABI-honest |
 | `behaviour.<plugin>` | `bgs_behaviour_runner.cpp` | BGS pair — image in, foreground mask out; with the pool dry, no write into a frame already handed on |
-| `behaviour.<plugin>_model` | `subsense_bgs_runner.cpp` | SuBSENSE's texture pattern, four-channel frames, a fixed clip's masks the same on every platform |
-| `behaviour.<plugin>_gpu` | `subsense_bgs_gpu_runner.cpp`, `display_gpu_harness.cpp` | SuBSENSE on the GPU: four-channel frames, 16-bit frames refused, each pixel's thresholds adapting as on the CPU, the detect mask; SKIPs without a Vulkan device |
+| `behaviour.<plugin>_model` | `subsense_bgs_runner.cpp`, `vibe_bgs_runner.cpp` | SuBSENSE's texture pattern, four-channel frames, a fixed clip's masks the same on every platform; ViBe's model made again for a new sample count, float frames refused |
+| `behaviour.<plugin>_gpu` | `subsense_bgs_gpu_runner.cpp`, `vibe_bgs_gpu_runner.cpp`, `display_gpu_harness.cpp` | SuBSENSE on the GPU: four-channel frames, 16-bit frames refused, each pixel's thresholds adapting as on the CPU, the detect mask. ViBe on the GPU: four-channel frames, padded rows, float frames refused, 16-bit colours told from the background as on the CPU. SKIP without a Vulkan device |
 | `nohardware.<plugin>` | `sdr_nohardware_runner.cpp` | SDR sources — no-device paths |
 | `stream.<plugin>` | `rtl_sdr_stream_runner.cpp`, `kraken_sdr_stream_runner.cpp`, `fake_rtlsdr.cpp` | rtl_sdr, nesdr and kraken_sdr streaming from a stand-in librtlsdr: the receiver opened, a block's levels, time, tuning, gain and sequence, what a node that falls behind loses |
 | `models.<plugin>` | `nesdr_models_runner.cpp` | nesdr's per-model capability gating |

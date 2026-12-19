@@ -24,6 +24,7 @@ struct VibePushConstants
     int32_t bg_samples_and;
     uint32_t sequence;
     int32_t bytes_per_channel;  // 1 = uint8, 2 = uint16
+    int32_t input_channels;     // a pixel's channels in the input: num_channels, or 4 for RGBA
 };
 
 // manages Vulkan compute pipeline and GPU buffers for ViBe BGS
@@ -43,8 +44,8 @@ public:
     // From record_gpu pass the node's SpcGpuPass: what a resize replaces is
     // then freed once no frame in flight uses it.
     bool prepare(VulkanContext& ctx, uint32_t width, uint32_t height,
-                 int num_channels, int bytes_per_channel, int bg_samples,
-                 SpcGpuPass* pass = nullptr);
+                 int num_channels, int input_channels, int bytes_per_channel,
+                 int bg_samples, SpcGpuPass* pass = nullptr);
 
     // Engine-driven coalesced first-frame init. Records the init upload +
     // init dispatch into the supplied secondary so the read of the input is
@@ -164,6 +165,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     int num_channels_ = 0;
+    int input_channels_ = 0;
     int bytes_per_channel_ = 0;
     int bg_samples_ = 0;
     uint32_t pixel_count_ = 0;
