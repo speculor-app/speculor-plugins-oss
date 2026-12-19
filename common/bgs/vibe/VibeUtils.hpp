@@ -209,21 +209,20 @@ namespace spclib::bgs
         }
         void set_bg_samples(uint32_t value)
         {
+            uint32_t samples = 2;
             if (value > 1)
             {
-                bg_samples = get_higher_value_bit(value);
+                samples = get_higher_value_bit(value);
                 // Clamp to the apply() bg_ptrs[MAX_BG_SAMPLES] stack-array bound
                 // (Vibe.cpp, = 64). get_higher_value_bit can exceed it (e.g.
                 // value >= 128 -> 128), which would overflow bg_ptrs.
-                if (bg_samples > 64) bg_samples = 64;
-                and_bg_samples = bg_samples - 1;
+                if (samples > 64) samples = 64;
             }
-            else
-            {
-                bg_samples = 2;
-                and_bg_samples = 1;
-            }
-            if (m_core_bgs != nullptr)
+            // the plugin sets every parameter whenever one changes
+            const bool restart = m_core_bgs != nullptr && samples != bg_samples;
+            bg_samples = samples;
+            and_bg_samples = samples - 1;
+            if (restart)
             {
                 m_core_bgs->restart();
             }

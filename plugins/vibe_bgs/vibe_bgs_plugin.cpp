@@ -322,7 +322,7 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
 
     const SpcFrame* in_frame = inputs[0].frame;
     int cv_type = spc::cv_type_for_format(in_frame->format);
-    if (cv_type < 0) return -1;
+    if (cv_type < 0 || CV_MAT_DEPTH(cv_type) == CV_32F) return -1;
 
     if (input_count > 1 && inputs[1].type == SPC_DATA_FRAME && inputs[1].frame)
         cache_detect_mask(s, inputs[1].frame);
@@ -402,18 +402,26 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
 // can't clobber a slot a prior in-flight submit is still reading — this is the
 // last write hazard that K=2 closes on the vibe→dual_morph chain.
 static bool acquire_input_upload(VibeBgsState* s, SpcGpuPass* pass,
-                                 const SpcFrame* in_frame, uint32_t frame_size,
+                                 const SpcFrame* in_frame, uint32_t row_bytes,
                                  VkBuffer& in_device, VkBuffer& in_staging)
 {
     in_device = VK_NULL_HANDLE;
     in_staging = VK_NULL_HANDLE;
     if (!pass) return false;
+    const auto h = static_cast<uint32_t>(in_frame->height);
+    const size_t frame_size = static_cast<size_t>(row_bytes) * h;
     SpcGpuEdgeBuffer up = spc::acquire_ringed_upload(
         pass, 0,
         static_cast<uint64_t>(s->gpu_pipeline->input_device_size()),
         static_cast<uint64_t>(frame_size));
     if (!up.device_buffer || !up.staging_buffer || !up.staging_mapped) return false;
-    std::memcpy(up.staging_mapped, in_frame->data, frame_size);
+    auto* dst = static_cast<uint8_t*>(up.staging_mapped);
+    if (in_frame->stride == row_bytes)
+        std::memcpy(dst, in_frame->data, frame_size);
+    else
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
+                        in_frame->data + static_cast<size_t>(y) * in_frame->stride, row_bytes);
     in_device  = static_cast<VkBuffer>(up.device_buffer);
     in_staging = static_cast<VkBuffer>(up.staging_buffer);
     return true;
@@ -445,26 +453,31 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     auto h = static_cast<uint32_t>(in_frame->height);
 
     int num_channels = 1;
+    int input_channels = 1;
     int bytes_per_channel = 1;
     switch (in_frame->format) {
+    case SPC_PIXEL_FORMAT_GRAY8:
+        break;
     case SPC_PIXEL_FORMAT_RGB24:
     case SPC_PIXEL_FORMAT_BGR24:
-        num_channels = 3; bytes_per_channel = 1; break;
+        num_channels = 3; input_channels = 3; break;
+    case SPC_PIXEL_FORMAT_RGBA32:
+        num_channels = 3; input_channels = 4; break;
     case SPC_PIXEL_FORMAT_GRAY16:
-        num_channels = 1; bytes_per_channel = 2; break;
+        bytes_per_channel = 2; break;
     case SPC_PIXEL_FORMAT_RGB48:
-        num_channels = 3; bytes_per_channel = 2; break;
-    case SPC_PIXEL_FORMAT_GRAY8:
+        num_channels = 3; input_channels = 3; bytes_per_channel = 2; break;
     default:
-        num_channels = 1; bytes_per_channel = 1; break;
+        return -1;
     }
 
-    if (!s->gpu_pipeline->prepare(*s->gpu_ctx, w, h, num_channels, bytes_per_channel, p.bg_samples,
-                                  pass))
+    if (!s->gpu_pipeline->prepare(*s->gpu_ctx, w, h, num_channels, input_channels,
+                                  bytes_per_channel, p.bg_samples, pass))
         return -1;
 
-    uint32_t frame_size = w * h * static_cast<uint32_t>(num_channels) *
-                          static_cast<uint32_t>(bytes_per_channel);
+    const uint32_t row_bytes = w * static_cast<uint32_t>(input_channels) *
+                               static_cast<uint32_t>(bytes_per_channel);
+    uint32_t frame_size = row_bytes * h;
     uint32_t mask_size  = w * h;
 
     bool input_on_gpu = in_frame->gpu_handle != 0 &&
@@ -493,6 +506,7 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     pc.bg_samples = static_cast<int32_t>(bg_p2 > 1 ? bg_p2 : 2);
     pc.sequence = s->gpu_frame_counter++;
     pc.bytes_per_channel = bytes_per_channel;
+    pc.input_channels = input_channels;
 
     auto cmd = static_cast<VkCommandBuffer>(pass->cmd_buffer_handle);
     if (!cmd) return -1;
@@ -523,7 +537,7 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     // GPU-resident input → device-to-device, no upload ring.
     VkBuffer in_device = VK_NULL_HANDLE, in_staging = VK_NULL_HANDLE;
     if (gpu_input_buf == VK_NULL_HANDLE &&
-        !acquire_input_upload(s, pass, in_frame, frame_size, in_device, in_staging)) {
+        !acquire_input_upload(s, pass, in_frame, row_bytes, in_device, in_staging)) {
         s->host.release_frame(out);
         return -1;
     }

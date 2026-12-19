@@ -20,6 +20,7 @@ layout(push_constant) uniform PushConstants {
     int bg_samples_and;
     uint frame_number;      // high bit = has_detect_mask
     int bytes_per_channel;  // 1 = uint8, 2 = uint16
+    int input_channels;     // a pixel's channels in the input: num_channels, or 4 for RGBA
 } pc;
 
 layout(std430, set = 0, binding = 0) readonly buffer InputFrame {
@@ -175,16 +176,20 @@ void main()
     // elements per sample plane (channel units)
     uint elements_per_sample = uint(pc.width * pc.height * pc.num_channels);
     uint pixel_element_offset = uint(pixel_idx * pc.num_channels);
+    uint input_element_offset = uint(pixel_idx * pc.input_channels);
 
     // read current pixel
     uint cur[3] = uint[3](0u, 0u, 0u);
     for (int c = 0; c < pc.num_channels; ++c)
-        cur[c] = read_input_element(pixel_element_offset + uint(c));
+        cur[c] = read_input_element(input_element_offset + uint(c));
 
     // count matching background samples
     // threshold is pre-scaled by the host for the bit depth
     uint good_count = 0u;
-    int color_threshold_sq = pc.threshold * pc.threshold * 9;
+    // squares of 16-bit differences overflow an int: a colour's distance and
+    // its threshold are compared as 64-bit sums, a high word and a low one
+    uint threshold_hi, threshold_lo;
+    umulExtended(uint(pc.threshold) * uint(pc.threshold), 9u, threshold_hi, threshold_lo);
 
     for (int s = 0; s < pc.bg_samples; ++s)
     {
@@ -203,14 +208,16 @@ void main()
         }
         else
         {
-            int dist_sq = 0;
+            uint dist_hi = 0u, dist_lo = 0u;
             for (int c = 0; c < 3; ++c)
             {
                 uint bg_val = read_bg_element(s_base + uint(c));
-                int diff = int(cur[c]) - int(bg_val);
-                dist_sq += diff * diff;
+                uint diff = uint(abs(int(cur[c]) - int(bg_val)));
+                uint carry;
+                dist_lo = uaddCarry(dist_lo, diff * diff, carry);
+                dist_hi += carry;
             }
-            if (dist_sq < color_threshold_sq)
+            if (dist_hi < threshold_hi || (dist_hi == threshold_hi && dist_lo < threshold_lo))
             {
                 good_count++;
                 if (good_count >= uint(pc.required_bg_samples)) break;

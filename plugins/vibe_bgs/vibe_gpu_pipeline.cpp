@@ -81,12 +81,12 @@ bool VibeGpuPipeline::init(VulkanContext& ctx)
 }
 
 bool VibeGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t height,
-                               int num_channels, int bytes_per_channel, int bg_samples,
-                               SpcGpuPass* pass)
+                               int num_channels, int input_channels, int bytes_per_channel,
+                               int bg_samples, SpcGpuPass* pass)
 {
     if (width == width_ && height == height_ &&
-        num_channels == num_channels_ && bytes_per_channel == bytes_per_channel_ &&
-        bg_samples == bg_samples_)
+        num_channels == num_channels_ && input_channels == input_channels_ &&
+        bytes_per_channel == bytes_per_channel_ && bg_samples == bg_samples_)
         return true;
 
     // wait for any in-flight work before destroying referenced resources
@@ -101,6 +101,7 @@ bool VibeGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t heigh
     width_ = width;
     height_ = height;
     num_channels_ = num_channels;
+    input_channels_ = input_channels;
     bytes_per_channel_ = bytes_per_channel;
     bg_samples_ = bg_samples;
     model_initialized_ = false;
@@ -108,10 +109,11 @@ bool VibeGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t heigh
     pixel_count_ = width * height;
 
     // compute sizes
-    frame_byte_size_ = static_cast<VkDeviceSize>(width) * height * num_channels * bytes_per_channel;
+    frame_byte_size_ = static_cast<VkDeviceSize>(width) * height * input_channels * bytes_per_channel;
     mask_byte_size_ = static_cast<VkDeviceSize>(width) * height;
 
-    VkDeviceSize model_buf_size = frame_byte_size_ * bg_samples;
+    VkDeviceSize model_buf_size =
+        static_cast<VkDeviceSize>(width) * height * num_channels * bytes_per_channel * bg_samples;
 
     // wide output mask: one uint32 per pixel eliminates atomic contention
     // on output writes (every pixel writes, 4 neighbors share a packed word)

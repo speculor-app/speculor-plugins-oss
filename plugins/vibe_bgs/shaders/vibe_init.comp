@@ -17,6 +17,7 @@ layout(push_constant) uniform PushConstants {
     int bg_samples_and;
     uint frame_number;
     int bytes_per_channel;  // 1 = uint8, 2 = uint16
+    int input_channels;     // a pixel's channels in the input: num_channels, or 4 for RGBA
 } pc;
 
 // input frame (packed into uint32: 4 bytes or 2 uint16 per word)
@@ -103,7 +104,7 @@ void main()
         int src_idx = neighbor.y * pc.width + neighbor.x;
 
         uint dst_base = uint(s) * elements_per_sample + uint(pixel_idx * pc.num_channels);
-        uint src_base = uint(src_idx * pc.num_channels);
+        uint src_base = uint(src_idx * pc.input_channels);
 
         for (int c = 0; c < pc.num_channels; ++c)
         {

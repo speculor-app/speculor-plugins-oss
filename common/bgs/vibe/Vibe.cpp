@@ -35,6 +35,7 @@ namespace spclib::bgs
     Vibe::Vibe(VibeParams _params, size_t _num_processes_parallel)
         : CoreBgs(_num_processes_parallel), m_params(_params)
     {
+        m_params.set_bgs(this);
     }
 
     Vibe::~Vibe()
