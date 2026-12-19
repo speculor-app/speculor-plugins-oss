@@ -52,6 +52,7 @@ struct SubsenseBgsState
     bool gpu_init_attempted;
     bool gpu_available;
     uint32_t gpu_frame_counter;
+    bool gpu_model_warned = false;
     spc::gpu::GpuFailureTracker gpu_failure{"SuBSENSE"};
 #endif
 };
@@ -75,28 +76,32 @@ SPC_PLUGIN_DESCRIPTOR(
         .int_param("required_matches", "Required Matches", 1, 10, 2, 1, "SuBSENSE")
             .param_help("Minimum matching background samples to classify as background")
         .float_param("initial_color_threshold", "Color Threshold", 1.0f, 255.0f, 30.0f, 1.0f, "SuBSENSE")
-            .param_help("Initial per-pixel color distance threshold (adapts over time on CPU, fixed on GPU)")
+            .param_help("Initial per-pixel color distance threshold (adapts over time)")
         .int_param("initial_desc_threshold", "Descriptor Threshold", 1, 16, 3, 1, "SuBSENSE")
-            .param_help("Initial LBSP hamming distance threshold (adapts over time on CPU, fixed on GPU)")
+            .param_help("Initial LBSP hamming distance threshold (adapts over time)")
         .float_param("learning_rate_lower", "LR Lower Bound", 0.001f, 1.0f, 0.01f, 0.001f, "SuBSENSE")
-            .param_help("Minimum adaptive learning rate per pixel (CPU only)")
+            .param_help("Minimum adaptive learning rate per pixel")
         .float_param("learning_rate_upper", "LR Upper Bound", 0.001f, 1.0f, 0.1f, 0.001f, "SuBSENSE")
-            .param_help("Maximum adaptive learning rate per pixel (CPU only)")
+            .param_help("Maximum adaptive learning rate per pixel")
 )
 
 // --- lifecycle ---
 
-// apply a parameter snapshot to the worker-owned SuBSENSE detector (worker thread)
-static void apply_params(SubsenseBgsState* s, const Params& p)
+static void copy_params(spclib::bgs::SuBSENSEParams& sp, const Params& p)
 {
-    if (!s->subsense) return;
-    auto& sp = s->subsense->get_parameters();
     sp.set_bg_samples(p.bg_samples);
     sp.set_required_matches(p.required_matches);
     sp.set_initial_color_threshold(p.initial_color_threshold);
     sp.set_initial_desc_threshold(p.initial_desc_threshold);
     sp.set_learning_rate_lower(p.learning_rate_lower);
     sp.set_learning_rate_upper(p.learning_rate_upper);
+}
+
+// apply a parameter snapshot to the worker-owned SuBSENSE detector (worker thread)
+static void apply_params(SubsenseBgsState* s, const Params& p)
+{
+    if (!s->subsense) return;
+    copy_params(s->subsense->get_parameters(), p);
 }
 
 static SpcPluginInstance* create_instance()
@@ -198,6 +203,7 @@ static int start(SpcPluginInstance* inst)
     s->gpu_init_attempted = false;
     s->gpu_available = false;
     s->gpu_frame_counter = 0;
+    s->gpu_model_warned = false;
     // Eager GPU init — record_gpu (engine coalesced path) bypasses process()
     // entirely, so the lazy try_init_gpu inside process() never runs in
     // coalesced mode. Same shape as mog2_bgs/vibe_bgs::start.
@@ -425,7 +431,9 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     if (step->inputs[0].type != SPC_DATA_FRAME || !step->inputs[0].frame) return -1;
     if (!s->gpu_available || !s->gpu_ctx || !s->gpu_pipeline) return -1;
 
-    const Params p = s->params.snapshot();  // one consistent view per frame
+    // one consistent view per frame, clamped as the CPU detector clamps it
+    spclib::bgs::SuBSENSEParams p;
+    copy_params(p, s->params.snapshot());
 
     const SpcFrame* in_frame = step->inputs[0].frame;
     int num_channels = 0, pixel_bytes = 0;
@@ -446,9 +454,17 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     auto h = static_cast<uint32_t>(in_frame->height);
     const bool use_mask = mask_usable(s, w, h);
 
-    if (!s->gpu_pipeline->prepare(*s->gpu_ctx, w, h, num_channels, pixel_bytes, p.bg_samples,
-                                  pass))
+    if (!s->gpu_pipeline->prepare(*s->gpu_ctx, w, h, num_channels, pixel_bytes,
+                                  p.get_bg_samples(), pass)) {
+        if (!s->gpu_model_warned) {
+            SPC_LOG_WARN(&s->host.cached_log,
+                "SuBSENSE GPU: %s cannot hold the model of %ux%u at %d samples — "
+                "running on the CPU", s->gpu_ctx->device_name().c_str(), w, h,
+                p.get_bg_samples());
+            s->gpu_model_warned = true;
+        }
         return -1;
+    }
 
     bool input_on_gpu = in_frame->gpu_handle != 0 &&
                         (in_frame->gpu_flags & SPC_GPU_FLAG_RESIDENT);
@@ -462,14 +478,14 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     pc.width = static_cast<int32_t>(w);
     pc.height = static_cast<int32_t>(h);
     pc.num_channels = num_channels;
-    pc.bg_samples = p.bg_samples;
-    pc.color_threshold = static_cast<int32_t>(p.initial_color_threshold);
-    pc.desc_threshold = p.initial_desc_threshold;
-    pc.required_matches = p.required_matches;
-    pc.learning_rate = 16;
+    pc.bg_samples = p.get_bg_samples();
+    pc.initial_color_threshold = p.get_initial_color_threshold();
+    pc.initial_desc_threshold = p.get_initial_desc_threshold();
+    pc.required_matches = p.get_required_matches();
+    pc.learning_rate_lower = p.get_learning_rate_lower();
+    pc.learning_rate_upper = p.get_learning_rate_upper();
     pc.sequence = s->gpu_frame_counter++;
     pc.has_mask = use_mask ? 1 : 0;
-    pc.width4 = (static_cast<int32_t>(w) + 3) / 4;
     pc.pixel_bytes = pixel_bytes;
 
     auto cmd = static_cast<VkCommandBuffer>(pass->cmd_buffer_handle);

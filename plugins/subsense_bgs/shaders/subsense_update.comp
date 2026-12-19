@@ -1,0 +1,134 @@
+#version 450
+
+// SuBSENSE, a frame's second pass: the samples take what the first pass chose,
+// each pixel's thresholds and learning rate follow how often it is foreground,
+// and the mask is written. A thread owns four pixels: with planes rounded up to
+// 4, every word of the samples, the state and the mask it writes is its own.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+    int num_channels;       // 1 or 3
+    int bg_samples;
+    float initial_color_threshold;
+    int initial_desc_threshold;
+    int required_matches;
+    float learning_rate_lower;
+    float learning_rate_upper;
+    uint sequence;
+    int has_mask;
+    int pixel_bytes;        // a pixel's bytes in the input: num_channels, or 4 for RGBA
+    uint plane;             // width * height rounded up to 4
+    uint model_frames;      // frames the model saw before this one, counted up to 5
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputFrame { uint data[]; } input_frame;
+layout(std430, set = 0, binding = 1) buffer BgColors { uint data[]; } bg_colors;
+layout(std430, set = 0, binding = 2) buffer BgDescs { uint data[]; } bg_descs;
+layout(std430, set = 0, binding = 4) writeonly buffer OutputMask { uint data[]; } output_mask;
+layout(std430, set = 0, binding = 6) buffer PixelState { float data[]; } state;
+layout(std430, set = 0, binding = 7) readonly buffer Scratch { uint data[]; } scratch;
+
+const uint FG = 1u;
+const uint OWN = 2u;
+const uint PUSH = 4u;
+
+// as on the CPU, (dx, dy)
+const ivec2 NEIGHBOURS[8] = ivec2[8](
+    ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0),
+    ivec2( 1,  0), ivec2(-1, 1), ivec2(0,  1), ivec2( 1, 1)
+);
+
+uint input_byte(uint i)
+{
+    return (input_frame.data[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
+void put_colour(uint i, uint v)
+{
+    uint w = i >> 2u;
+    uint shift = (i & 3u) * 8u;
+    bg_colors.data[w] = (bg_colors.data[w] & ~(0xFFu << shift)) | (v << shift);
+}
+
+void put_desc(uint i, uint v)
+{
+    uint w = i >> 1u;
+    uint shift = (i & 1u) * 16u;
+    bg_descs.data[w] = (bg_descs.data[w] & ~(0xFFFFu << shift)) | (v << shift);
+}
+
+// sample k of pixel q takes pixel p's colour and descriptors
+void store(uint q, uint k, uint p)
+{
+    uint i = (k * pc.plane + q) * uint(pc.num_channels);
+    uint b = p * uint(pc.pixel_bytes);
+    uint d01 = scratch.data[p];
+    put_colour(i, input_byte(b));
+    put_desc(i, d01 & 0xFFFFu);
+    if (pc.num_channels == 3) {
+        put_colour(i + 1u, input_byte(b + 1u));
+        put_colour(i + 2u, input_byte(b + 2u));
+        put_desc(i + 1u, d01 >> 16u);
+        put_desc(i + 2u, scratch.data[pc.plane + p] & 0xFFFFu);
+    }
+}
+
+void main()
+{
+    uint group = gl_GlobalInvocationID.x;
+    uint np = uint(pc.width) * uint(pc.height);
+    if (group * 4u >= np) return;
+    uint P = pc.plane;
+    uint mask = 0u;
+    for (uint j = 0u; j < 4u && group * 4u + j < np; ++j) {
+        uint q = group * 4u + j;
+        int qx = int(q % uint(pc.width));
+        int qy = int(q / uint(pc.width));
+        // the CPU's order: pixels in raster order, each storing into a sample
+        // of its own before it pushes to a neighbour's
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                int px = qx + dx;
+                int py = qy + dy;
+                if (px < 0 || py < 0 || px >= pc.width || py >= pc.height) continue;
+                uint p = uint(py) * uint(pc.width) + uint(px);
+                uint what = scratch.data[2u * P + p];
+                if (p == q && (what & OWN) != 0u)
+                    store(q, (what >> 8u) & 0x7Fu, q);
+                if ((what & PUSH) != 0u) {
+                    ivec2 n = NEIGHBOURS[(what >> 4u) & 7u];
+                    if (clamp(px + n.x, 0, pc.width - 1) == qx && clamp(py + n.y, 0, pc.height - 1) == qy)
+                        store(q, (what >> 16u) & 0x7Fu, p);
+                }
+            }
+
+        bool fg = (scratch.data[2u * P + q] & FG) != 0u;
+        if (pc.model_frames >= 5u) {
+            float blink = state.data[3u * P + q];
+            blink = state.data[4u * P + q] != 0.0 ? blink * 0.95 + 0.05 : blink * 0.9;
+            float ct = state.data[q];
+            float dt = state.data[P + q];
+            float lr = state.data[2u * P + q];
+            if (blink > 0.5) {
+                ct = min(ct * 1.02, 255.0);
+                dt = min(dt * 1.02, 16.0);
+                lr = min(lr * 1.05, pc.learning_rate_upper);
+            } else if (blink < 0.1) {
+                ct = max(ct * 0.99, pc.initial_color_threshold * 0.5);
+                dt = max(dt * 0.99, 1.0);
+                lr = max(lr * 0.98, pc.learning_rate_lower);
+            }
+            state.data[q] = ct;
+            state.data[P + q] = dt;
+            state.data[2u * P + q] = lr;
+            state.data[3u * P + q] = blink;
+        }
+        state.data[4u * P + q] = fg ? 1.0 : 0.0;
+        if (fg)
+            mask |= 0xFFu << (j * 8u);
+    }
+    output_mask.data[group] = mask;
+}
