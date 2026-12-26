@@ -27,7 +27,7 @@ layout(push_constant) uniform PushConstants {
 layout(std430, set = 0, binding = 0) readonly buffer InputFrame { uint data[]; } input_frame;
 layout(std430, set = 0, binding = 1) buffer BgColors { uint data[]; } bg_colors;
 layout(std430, set = 0, binding = 2) buffer BgDescs { uint data[]; } bg_descs;
-layout(std430, set = 0, binding = 7) readonly buffer Scratch { uint data[]; } scratch;
+layout(std430, set = 0, binding = 6) readonly buffer Scratch { uint data[]; } scratch;
 
 uint input_byte(uint i)
 {

@@ -36,11 +36,11 @@ layout(std430, set = 0, binding = 3) readonly buffer DetectMask { uint data[]; }
 
 // planes of `plane` floats: colour threshold, descriptor threshold, learning
 // rate, how often the pixel is foreground, whether it was in the last frame
-layout(std430, set = 0, binding = 6) buffer PixelState { float data[]; } state;
+layout(std430, set = 0, binding = 5) buffer PixelState { float data[]; } state;
 
 // planes of `plane` uints: descriptors of channels 0 | 1 << 16, of channel 2,
 // and what the second pass does
-layout(std430, set = 0, binding = 7) writeonly buffer Scratch { uint data[]; } scratch;
+layout(std430, set = 0, binding = 6) writeonly buffer Scratch { uint data[]; } scratch;
 
 const uint FG = 1u;
 const uint OWN = 2u;    // a sample of its own (bits 8..14) takes the pixel

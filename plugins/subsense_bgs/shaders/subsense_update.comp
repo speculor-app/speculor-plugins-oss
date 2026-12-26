@@ -28,8 +28,8 @@ layout(std430, set = 0, binding = 0) readonly buffer InputFrame { uint data[]; }
 layout(std430, set = 0, binding = 1) buffer BgColors { uint data[]; } bg_colors;
 layout(std430, set = 0, binding = 2) buffer BgDescs { uint data[]; } bg_descs;
 layout(std430, set = 0, binding = 4) writeonly buffer OutputMask { uint data[]; } output_mask;
-layout(std430, set = 0, binding = 6) buffer PixelState { float data[]; } state;
-layout(std430, set = 0, binding = 7) readonly buffer Scratch { uint data[]; } scratch;
+layout(std430, set = 0, binding = 5) buffer PixelState { float data[]; } state;
+layout(std430, set = 0, binding = 6) readonly buffer Scratch { uint data[]; } scratch;
 
 const uint FG = 1u;
 const uint OWN = 2u;

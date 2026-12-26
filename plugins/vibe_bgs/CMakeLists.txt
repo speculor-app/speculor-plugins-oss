@@ -22,10 +22,7 @@ endif()
 if(SPC_VULKAN_FOUND AND SPC_GLSLANG_VALIDATOR)
     message(STATUS "ViBe BGS: Vulkan found — building with GPU acceleration")
     spc_enable_gpu(vibe_bgs)
-    spc_add_gpu_shaders(vibe_bgs SHADERS
-        vibe_init.comp vibe_process.comp
-        vibe_init_wide.comp vibe_process_wide.comp
-        vibe_pack_mask.comp)
+    spc_add_gpu_shaders(vibe_bgs SHADERS vibe_init.comp vibe_process.comp)
     target_sources(vibe_bgs PRIVATE vibe_gpu_pipeline.h vibe_gpu_pipeline.cpp)
 else()
     message(STATUS "ViBe BGS: Vulkan not available — building CPU-only")
