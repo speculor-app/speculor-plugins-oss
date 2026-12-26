@@ -191,6 +191,14 @@ if(TARGET kraken_sdr)
     set_target_properties(spc_kraken_stream PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
     add_test(NAME stream.kraken_sdr COMMAND spc_kraken_stream $<TARGET_FILE:kraken_sdr>)
     set_tests_properties(stream.kraken_sdr PROPERTIES TIMEOUT 120)
+    spc_add_plugin_test(spc_kraken_revive
+        SOURCES kraken_sdr_revive_runner.cpp
+        PLUGINS kraken_sdr
+    )
+    target_link_libraries(spc_kraken_revive PRIVATE fake_rtlsdr)
+    set_target_properties(spc_kraken_revive PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
+    add_test(NAME revive.kraken_sdr COMMAND spc_kraken_revive $<TARGET_FILE:kraken_sdr>)
+    set_tests_properties(revive.kraken_sdr PROPERTIES TIMEOUT 120)
     message(STATUS "[tests] stream registered for: kraken_sdr")
 endif()
 

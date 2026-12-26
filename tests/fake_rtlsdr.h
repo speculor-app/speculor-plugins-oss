@@ -43,3 +43,10 @@ FAKE_RTLSDR_API int fake_rtlsdr_direct_sampling();
 
 // The buffer length the last read of the receiver opened last asked for, in bytes.
 FAKE_RTLSDR_API uint32_t fake_rtlsdr_buf_len();
+
+// The manual gain the receiver at `index` was last set to, in tenths of a dB, or
+// -1 while its tuner or its RTL2832U is on automatic gain.
+FAKE_RTLSDR_API int fake_rtlsdr_gain(uint32_t index);
+
+// How many times the receiver at `index` has been opened.
+FAKE_RTLSDR_API int fake_rtlsdr_opens(uint32_t index);

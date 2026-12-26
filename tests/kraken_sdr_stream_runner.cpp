@@ -1,5 +1,7 @@
 // kraken_sdr streaming from a stand-in librtlsdr (fake_rtlsdr.h) that lists the
-// five receivers of a KrakenSDR: what its blocks say of their samples.
+// five receivers of a KrakenSDR: what its blocks say of their samples, and that
+// each port carries the receiver with its serial when the receivers were plugged
+// in again, in another order, after the plugin loaded.
 
 #include "fake_rtlsdr.h"
 
@@ -58,7 +60,26 @@ struct Block {
     int64_t timestamp_ns = 0;
     double rate = 0, center = 0, bandwidth = 0, gain = 0;
     bool agc = false;
+    int16_t first = 0;
 };
+
+// The receivers as plugged in after the plugin loaded: another dongle first, then
+// the KrakenSDR's in reverse, so channel k (serial 1000 + k) is at index 5 - k.
+constexpr uint32_t index_of(int k)
+{
+    return static_cast<uint32_t>(kChannels - k);
+}
+
+// what channel k's receiver delivers, and the level its port carries for it
+constexpr unsigned char byte_of(int k)
+{
+    return static_cast<unsigned char>(100 + 20 * k);
+}
+
+constexpr int16_t level_of(int k)
+{
+    return static_cast<int16_t>((byte_of(k) * 2 - 255) * 128);
+}
 
 // The block the node sends next on each port; false when it sends none.
 bool next_blocks(PluginUnderTest& p, Block (&b)[kChannels])
@@ -69,19 +90,29 @@ bool next_blocks(PluginUnderTest& p, Block (&b)[kChannels])
         if (!out[k].table) return false;
         const SpcTable& t = *out[k].table;
         b[k] = {t.record_count, t.sequence, t.timestamp_ns, t.sample_rate_hz, t.center_freq_hz,
-                t.bandwidth_hz, t.gain_db, t.agc_enabled != 0};
+                t.bandwidth_hz, t.gain_db, t.agc_enabled != 0,
+                t.record_count ? static_cast<const int16_t*>(t.data)[0] : int16_t{0}};
     }
     return true;
 }
 
-// `samples` at the middle level to each of the five receivers
+// `samples` to each of the five receivers, at the level of its channel
 bool deliver_all(uint32_t samples)
 {
-    const std::vector<unsigned char> bytes(size_t{samples} * 2, 128);
     bool ok = true;
-    for (uint32_t k = 0; k < kChannels; ++k)
-        ok &= fake_rtlsdr_deliver_to(k, bytes.data(), static_cast<uint32_t>(bytes.size())) == 0;
+    for (int k = 0; k < kChannels; ++k) {
+        const std::vector<unsigned char> bytes(size_t{samples} * 2, byte_of(k));
+        ok &= fake_rtlsdr_deliver_to(index_of(k), bytes.data(),
+                                     static_cast<uint32_t>(bytes.size())) == 0;
+    }
     return ok;
+}
+
+bool each_port_its_receiver(const Block (&b)[kChannels])
+{
+    for (int k = 0; k < kChannels; ++k)
+        if (b[k].first != level_of(k)) return false;
+    return true;
 }
 
 bool alike(const Block (&b)[kChannels])
@@ -116,6 +147,13 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "FAIL: %s\n", plugin.error().c_str());
         return 1;
     }
+    const FakeReceiver replugged[kChannels + 1] = {{"RTL2838UHIDIR", "00000001"},
+                                                   {"RTL2838UHIDIR", "1004"},
+                                                   {"RTL2838UHIDIR", "1003"},
+                                                   {"RTL2838UHIDIR", "1002"},
+                                                   {"RTL2838UHIDIR", "1001"},
+                                                   {"RTL2838UHIDIR", "1000"}};
+    fake_rtlsdr_set_receivers(replugged, kChannels + 1);
     FakeHost host;
     host.serve_tables(plugin.descriptor());
     plugin.set_host_services(host.services());
@@ -135,6 +173,7 @@ int main(int argc, char** argv)
     const int64_t first =
         kUtc - static_cast<int64_t>(static_cast<double>(kBlock / 2) * 1e9 / kReportedRate);
     check(alike(b) && b[0].records == kBlock, "five blocks alike, of 65536 samples");
+    check(each_port_its_receiver(b), "each port carrying the receiver with its serial");
     check(b[0].sequence == 1, "the first numbered 1");
     check(std::llabs(b[0].timestamp_ns - first) <= 1000,
           "stamped when its first sample was taken, in the first delivery");

@@ -72,11 +72,25 @@ static bool detect_kraken(bool relax, uint32_t out_hw_index[NUM_CH], SpcLogConte
     return false;
 }
 
+// The receiver with channel k's serial. One that is open may not be
+// found: librtlsdr cannot always read its USB strings.
+static bool find_channel(int k, uint32_t* out_hw_index)
+{
+    char want[16];
+    std::snprintf(want, sizeof(want), "%d", KRAKEN_SERIAL_BASE + k);
+    for (const auto& d : spc::rtlsdr::RtlSdrDevice::enumerate()) {
+        if (std::strcmp(d.serial, want) == 0) {
+            *out_hw_index = d.index;
+            return true;
+        }
+    }
+    return false;
+}
+
 // ── device registry (populated at scan) ─────────────────────────────
 
 static struct KrakenRegistry {
     bool present = false;
-    uint32_t hw_index[NUM_CH] = {};
 
     // gain table queried from channel 0 after open (all five are R820T2, so one
     // table applies to all); used to snap the requested dB gain to a hw step.
@@ -109,6 +123,7 @@ struct KrakenSdrState {
     int32_t bias_tee[NUM_CH] = {};    // GPIO 1..5 (per SMA port)
 
     int32_t relax_serial_match = 0;   // fallback detection for reflashed units
+    uint32_t hw_index[NUM_CH] = {};   // the receiver each channel was opened at
 
     double actual_sample_rate = 2400000.0;
 
@@ -170,7 +185,8 @@ static void scan_devices(SpcHost* svc)
     if (svc && svc->log) log = spc::log_context(svc);
 
     SPC_LOG_INFO(&log, "KrakenSDR: scanning for device...");
-    g_registry.present = detect_kraken(false, g_registry.hw_index, &log);
+    uint32_t idx[NUM_CH];
+    g_registry.present = detect_kraken(false, idx, &log);
     g_registry.initialized = true;
 
     if (g_registry.present)
@@ -350,6 +366,29 @@ static float auto_cal_gain_db(int32_t freq_hz)
     return k_db[best];
 }
 
+static int cal_gain_tenths(const KrakenSdrState* s)
+{
+    return snap_gain_tenths((s->cal_gain_db >= 0.0f) ? s->cal_gain_db
+                                                     : auto_cal_gain_db(s->center_freq));
+}
+
+// The gain a reopened tuner rejoins at: the calibration gain while the noise
+// source is on, so its burst meets the gain the other four are at.
+static void set_array_gain(const KrakenSdrState* s, spc::rtlsdr::RtlSdrDevice* d)
+{
+    d->set_agc(false);
+    d->set_tuner_gain_mode(true);
+    if (s->cal_gain_active) {
+        d->set_tuner_gain(cal_gain_tenths(s));
+        return;
+    }
+    d->set_tuner_gain(snap_gain_tenths(s->gain_db));
+    if (s->agc_enabled) {
+        d->set_tuner_gain_mode(false);
+        d->set_agc(true);
+    }
+}
+
 // While the noise source is on, the antennas are switched out — the only
 // signal gain has to fit is the burst itself, and at a DAB operating gain it
 // rails the 8-bit ADC (measured: 34.8% of burst samples clipped). heimdall
@@ -357,9 +396,7 @@ static float auto_cal_gain_db(int32_t freq_hz)
 static void enter_cal_gain(KrakenSdrState* s)
 {
     s->cal_gain_active = true;
-    const float db = (s->cal_gain_db >= 0.0f) ? s->cal_gain_db
-                                              : auto_cal_gain_db(s->center_freq);
-    const int target = snap_gain_tenths(db);
+    const int target = cal_gain_tenths(s);
     const bool agc = s->agc_enabled != 0;
     bool ok[NUM_CH] = {true, true, true, true, true};
     for_each_tuner_parallel(s, [&](int k, spc::rtlsdr::RtlSdrDevice* d) {
@@ -541,12 +578,9 @@ static int start(SpcPluginInstance* inst)
         return 0;  // graceful no-op — pipeline runs, this source produces nothing
     }
 
-    uint32_t idx[NUM_CH];
-    bool present = g_registry.present;
-    if (present) std::memcpy(idx, g_registry.hw_index, sizeof(idx));
-    else present = detect_kraken(s->relax_serial_match != 0, idx, &s->host.cached_log);
-
-    if (!present) {
+    // found again rather than taken from the scan at load: receivers plugged in
+    // since then are numbered afresh
+    if (!detect_kraken(s->relax_serial_match != 0, s->hw_index, &s->host.cached_log)) {
         SPC_LOG_WARN(&s->host.cached_log,
                      "KrakenSDR: no device — need 5 RTL-SDR dongles (serials 1000-1004)");
         return 0;  // graceful no-op
@@ -556,7 +590,7 @@ static int start(SpcPluginInstance* inst)
     // open is a hard failure
     for (int k = 0; k < NUM_CH; ++k) {
         s->devices[k] = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
-        if (!s->devices[k]->open(idx[k])) {
+        if (!s->devices[k]->open(s->hw_index[k])) {
             SPC_LOG_ERROR(&s->host.cached_log, "KrakenSDR: failed to open channel %d", k);
             close_all(s);
             return -1;
@@ -688,32 +722,28 @@ static void request_stop(SpcPluginInstance* inst)
 // this clears everything short of an actual power loss — the closest thing to
 // a per-channel power-cycle the hardware allows (the five dongles share one
 // rail behind the internal hub; there is no per-port power switching).
-// Re-detects by serial rather than trusting the old index: a device that fell
-// off the bus and back may have re-enumerated elsewhere.
+// Found again by serial rather than trusting the old index: a device that fell
+// off the bus and back may have re-enumerated elsewhere. A reflashed unit, with
+// no serials to go by, keeps its index.
 static bool reopen_channel(KrakenSdrState* s, int k)
 {
     s->devices[k].reset();   // cancels + joins the read thread, releases the handle
 
-    uint32_t idx[NUM_CH];
-    if (!detect_kraken(s->relax_serial_match != 0, idx, &s->host.cached_log)) return false;
+    uint32_t idx = s->hw_index[k];
+    if (!find_channel(k, &idx) && !s->relax_serial_match) return false;
 
     auto dev = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
-    if (!dev->open(idx[k])) return false;
+    if (!dev->open(idx)) return false;
+    s->hw_index[k] = idx;
 
     // same bring-up order as start(): rate, dithering before the tune, tune,
-    // bandwidth, ppm, manual-gain seed (then AGC if enabled)
+    // bandwidth, ppm, then the gain
     dev->set_sample_rate(static_cast<uint32_t>(s->sample_rate));
     dev->set_dithering(s->dithering != 0);
     dev->set_center_freq(static_cast<uint32_t>(s->center_freq));
     dev->set_bandwidth(static_cast<uint32_t>(s->bandwidth));
     dev->set_freq_correction(s->freq_correction);
-    dev->set_agc(false);
-    dev->set_tuner_gain_mode(true);
-    dev->set_tuner_gain(snap_gain_tenths(s->gain_db));
-    if (s->agc_enabled) {
-        dev->set_tuner_gain_mode(false);
-        dev->set_agc(true);
-    }
+    set_array_gain(s, dev.get());
     s->devices[k] = std::move(dev);
 
     // channel 0 owns the noise-source and bias-tee GPIO — restore its state

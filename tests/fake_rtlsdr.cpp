@@ -24,6 +24,10 @@ struct Receiver {
     uint32_t center = 0;
     int direct = 0;
     uint32_t buf_len = 0;
+    int gain = 0;
+    bool manual = false;
+    bool agc = false;
+    int opens = 0;
     bool reading = false;
     bool cancelled = false;
     const unsigned char* pending = nullptr;
@@ -112,6 +116,20 @@ FAKE_RTLSDR_API uint32_t fake_rtlsdr_buf_len()
     return last_opened < 0 ? 0 : receivers[last_opened].buf_len;
 }
 
+FAKE_RTLSDR_API int fake_rtlsdr_gain(uint32_t index)
+{
+    std::lock_guard lock(mu);
+    if (index >= receivers.size()) return -1;
+    const Receiver& r = receivers[index];
+    return r.manual && !r.agc ? r.gain : -1;
+}
+
+FAKE_RTLSDR_API int fake_rtlsdr_opens(uint32_t index)
+{
+    std::lock_guard lock(mu);
+    return index < receivers.size() ? receivers[index].opens : 0;
+}
+
 FAKE_RTLSDR_API uint32_t rtlsdr_get_device_count()
 {
     std::lock_guard lock(mu);
@@ -138,7 +156,12 @@ FAKE_RTLSDR_API int rtlsdr_open(rtlsdr_dev** dev, uint32_t index)
 {
     std::lock_guard lock(mu);
     if (index >= receivers.size() || receivers[index].open) return -1;
-    receivers[index].open = true;
+    Receiver& r = receivers[index];
+    r.open = true;
+    r.gain = 0;
+    r.manual = false;
+    r.agc = false;
+    ++r.opens;
     last_opened = static_cast<int>(index);
     *dev = &handles[index];
     return 0;
@@ -179,13 +202,17 @@ FAKE_RTLSDR_API uint32_t rtlsdr_get_sample_rate(rtlsdr_dev* dev)
     return rate ? rate - 3 : 0;
 }
 
-FAKE_RTLSDR_API int rtlsdr_set_tuner_gain_mode(rtlsdr_dev*, int)
+FAKE_RTLSDR_API int rtlsdr_set_tuner_gain_mode(rtlsdr_dev* dev, int manual)
 {
+    std::lock_guard lock(mu);
+    of(dev).manual = manual != 0;
     return 0;
 }
 
-FAKE_RTLSDR_API int rtlsdr_set_tuner_gain(rtlsdr_dev*, int)
+FAKE_RTLSDR_API int rtlsdr_set_tuner_gain(rtlsdr_dev* dev, int gain)
 {
+    std::lock_guard lock(mu);
+    of(dev).gain = gain;
     return 0;
 }
 
@@ -195,8 +222,10 @@ FAKE_RTLSDR_API int rtlsdr_get_tuner_gains(rtlsdr_dev*, int* gains)
     return static_cast<int>(std::size(kR820tGains));
 }
 
-FAKE_RTLSDR_API int rtlsdr_set_agc_mode(rtlsdr_dev*, int)
+FAKE_RTLSDR_API int rtlsdr_set_agc_mode(rtlsdr_dev* dev, int on)
 {
+    std::lock_guard lock(mu);
+    of(dev).agc = on != 0;
     return 0;
 }
 
