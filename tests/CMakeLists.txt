@@ -105,6 +105,24 @@ if(TARGET vibe_bgs)
     add_test(NAME behaviour.vibe_bgs_model
              COMMAND spc_vibe_bgs_tests $<TARGET_FILE:vibe_bgs>)
     set_tests_properties(behaviour.vibe_bgs_model PROPERTIES TIMEOUT 120)
+
+    # the ViBe model itself, compiled in as the plugin compiles it
+    spc_add_plugin_test(spc_vibe_model_tests
+        SOURCES vibe_model_runner.cpp ${SPC_OSS_COMMON_DIR}/bgs/vibe/Vibe.cpp
+        PLUGINS vibe_bgs
+    )
+    target_include_directories(spc_vibe_model_tests PRIVATE ${SPC_OSS_COMMON_DIR})
+    target_link_libraries(spc_vibe_model_tests PRIVATE SpeculorSDK::spclib)
+    if(NOT MSVC)
+        find_package(TBB QUIET)
+        if(TARGET TBB::tbb)
+            target_link_libraries(spc_vibe_model_tests PRIVATE TBB::tbb)
+        else()
+            target_link_libraries(spc_vibe_model_tests PRIVATE tbb)
+        endif()
+    endif()
+    add_test(NAME model.vibe COMMAND spc_vibe_model_tests)
+    set_tests_properties(model.vibe PROPERTIES TIMEOUT 120)
 endif()
 
 # SKIPs (exit 0) without a Vulkan device.

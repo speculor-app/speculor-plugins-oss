@@ -319,6 +319,8 @@ namespace spclib::bgs
 
     void Vibe::get_background_image(cv::Mat &_bg_image)
     {
+        // the samples were made for the parameters of the last initialise
+        if (!m_initialized || !m_orig_img_size) return;
         cv::Mat avg_bg_img = cv::Mat::zeros(m_orig_img_size->height, m_orig_img_size->width, CV_32FC(m_orig_img_size->num_channels));
 
         const float inv_bg_samples = 1.0f / static_cast<float>(m_params.bg_samples);
