@@ -13,6 +13,7 @@
 #include <gpu/vulkan_context.h>
 #include <gpu/gpu_host.h>
 #include <gpu/gpu_failure_tracker.h>
+#include <gpu/copy_rows.h>
 #include "vibe_gpu_pipeline.h"
 #endif
 
@@ -483,9 +484,13 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
     bool input_on_gpu = in_frame->gpu_handle != 0 &&
                         (in_frame->gpu_flags & SPC_GPU_FLAG_RESIDENT);
     VkBuffer gpu_input_buf = VK_NULL_HANDLE;
+    uint32_t gpu_input_stride = in_frame->stride;
     if (input_on_gpu) {
         auto entry = spc::gpu::buffer_from_host(s->host.svc, in_frame->gpu_handle);
-        if (entry.buffer != VK_NULL_HANDLE) gpu_input_buf = entry.buffer;
+        if (entry.buffer != VK_NULL_HANDLE) {
+            gpu_input_buf = entry.buffer;
+            if (entry.stride) gpu_input_stride = entry.stride;
+        }
     }
 
     spc::gpu::VibePushConstants pc{};
@@ -540,6 +545,17 @@ static int record_gpu(SpcPluginInstance* inst, SpcStep* step, SpcGpuPass* pass)
         !acquire_input_upload(s, pass, in_frame, row_bytes, in_device, in_staging)) {
         s->host.release_frame(out);
         return -1;
+    }
+
+    // the shaders read packed rows
+    if (const uint32_t packed = row_bytes;
+        gpu_input_buf != VK_NULL_HANDLE && gpu_input_stride != packed) {
+        const auto up = spc::acquire_ringed_upload(pass, 0, s->gpu_pipeline->input_device_size(),
+                                                   s->gpu_pipeline->input_device_size());
+        if (!up.device_buffer) { s->host.release_frame(out); return -1; }
+        auto packed_buf = static_cast<VkBuffer>(up.device_buffer);
+        spc::gpu::cmd_copy_rows(cmd, gpu_input_buf, gpu_input_stride, packed_buf, packed, packed, h);
+        gpu_input_buf = packed_buf;
     }
 
     // First-frame init: record the upload + init dispatch into the engine

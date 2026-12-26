@@ -1,7 +1,7 @@
 // vibe_bgs on the GPU: a four-channel frame is read as its three colours, a
 // frame of float levels is refused, a 16-bit colour is told from the
 // background as on the CPU however far apart they are, and a frame whose rows
-// are padded is read by its rows.
+// are padded is read by its rows, from the CPU or already on the GPU.
 //
 // usage: spc_vibe_bgs_gpu_tests <path-to-vibe_bgs>
 // SKIPs (exit 0) without a Vulkan device.
@@ -95,6 +95,19 @@ public:
         return m;
     }
 
+    // the mask of a packed RGB24 frame `px` lent on the GPU with padded rows
+    std::vector<uint8_t> lent_mask(VulkanContext& ctx, const std::vector<uint8_t>& px, uint32_t stride,
+                                   uint64_t sequence, int& rc)
+    {
+        display_test::LentFrame in(ctx, px, kW, kH, kW * 3, stride, SPC_PIXEL_FORMAT_RGB24, sequence);
+        SpcData data{};
+        data.type = SPC_DATA_FRAME;
+        data.frame = &in.frame;
+        std::vector<uint8_t> m;
+        if (!in.ok() || !display_test::record_gpu_gray(ctx, p_, &data, 1, 2, rc, m)) m.clear();
+        return m;
+    }
+
 private:
     spc::testing::PluginUnderTest p_;
     spc::testing::FakeHost host_;
@@ -150,7 +163,7 @@ std::string percent(double share)
 // Two nodes, one given the clip as `format_b` with rows `stride_b` bytes
 // apart: their masks agree but for the odd sample two writes race for.
 void read_alike(const std::string& path, VulkanContext& ctx, SpcPixelFormat format_b, uint32_t bytes_b,
-                uint32_t stride_b, const char* what)
+                uint32_t stride_b, const char* what, bool lent = false)
 {
     std::printf("%s\n", what);
     Node a, b;
@@ -160,10 +173,11 @@ void read_alike(const std::string& path, VulkanContext& ctx, SpcPixelFormat form
     size_t found = 0;
     bool ok = true;
     for (uint32_t i = 0; ok && i < frames; ++i) {
-        auto pa = clip_frame(i, 3, kW * 3), pb = clip_frame(i, bytes_b, stride_b);
+        auto pa = clip_frame(i, 3, kW * 3), pb = clip_frame(i, bytes_b, lent ? kW * 3 : stride_b);
         int rc_a = -1, rc_b = -1;
         const auto ma = a.mask(true, ctx, pa, SPC_PIXEL_FORMAT_RGB24, kW * 3, i, rc_a);
-        const auto mb = b.mask(true, ctx, pb, format_b, stride_b, i, rc_b);
+        const auto mb = lent ? b.lent_mask(ctx, pb, stride_b, i, rc_b)
+                             : b.mask(true, ctx, pb, format_b, stride_b, i, rc_b);
         ok = rc_a == 0 && rc_b == 0 && !ma.empty() && !mb.empty();
         const double d = share_differing(ma, mb);
         if (d > worst) worst = d;
@@ -266,6 +280,7 @@ int main(int argc, char** argv)
     const std::string path = argv[1];
     read_alike(path, *ctx, SPC_PIXEL_FORMAT_RGBA32, 4, kW * 4, "a four-channel frame");
     read_alike(path, *ctx, SPC_PIXEL_FORMAT_RGB24, 3, kW * 3 + 20, "a frame whose rows are padded");
+    read_alike(path, *ctx, SPC_PIXEL_FORMAT_RGB24, 3, kW * 3 + 12, "a frame on the GPU whose rows are padded", true);
     a_float_frame_is_refused(path, *ctx);
     a_far_16_bit_colour_is_found(path, *ctx);
     a_still_16_bit_colour_background_stays_quiet(path, *ctx);

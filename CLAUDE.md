@@ -34,6 +34,7 @@ the public [Speculor SDK bundle](https://github.com/speculor-app/speculor-sdk-di
 ## Layout
 
 ```
+common/gpu/        # copy_rows: a GPU input whose rows are padded, copied packed for a shader that reads packed rows
 common/bgs/        # LITIV-derived CPU algorithm sources (Apache-2.0, © 2015 P-L St-Charles)
   vibe/            #   Vibe.{hpp,cpp}, VibeUtils.hpp
   subsense/        #   SuBSENSE.{hpp,cpp}, SuBSENSEUtils.hpp, LBSP.hpp
@@ -75,22 +76,24 @@ include trees are disjoint, so there is no collision.
 
 ## Tests
 
-`-DSPECULOR_BUILD_TESTS=ON` builds `tests/`; run with `ctest --test-dir build --output-on-failure`. Twenty tests run per platform in CI, and `Build (Linux)` / `Build (Windows)` are required checks.
+`-DSPECULOR_BUILD_TESTS=ON` builds `tests/`; run with `ctest --test-dir build --output-on-failure`. Every one runs on both platforms in CI, and `Build (Linux)` / `Build (Windows)` are required checks.
 
 The app's nightly also runs this suite under ASan + UBSan (`build.sh --sanitize=address --plugin-tests`, in `build-asan/plugins-oss-build`). It builds against the SDK's source rather than a bundle, instrumented and without LTO, so that tree configures the plugins with `SPC_ENABLE_IPO=OFF`. A UBSan report or a leak fails its test there; leaks in third-party code are listed, with their reasons, in the app's `tests/lsan.supp`.
 
 **The plugin list is explicit, and that is the trap.** `tests/CMakeLists.txt` holds a `_candidates` list filtered through `if(TARGET ...)` — the filter exists so a plugin held back by the release gate drops out instead of failing the configure, *not* to discover new plugins. Nothing warns you about a plugin you never added; it is simply never tested, which reads exactly like a plugin that passes. (`speculor-plugins` auto-discovers instead, because at ~140 plugins a hand-written list would be stale within a week.)
 
-Six tiers, each registered per plugin so a failure names the plugin:
+Each tier is registered per plugin so a failure names the plugin:
 
 | Tier | Runner | Covers |
 |---|---|---|
 | `conformance.<plugin>` | `conformance_runner.cpp` | every plugin — loadable, ABI-honest |
 | `behaviour.<plugin>` | `bgs_behaviour_runner.cpp` | BGS pair — image in, foreground mask out; with the pool dry, no write into a frame already handed on |
 | `behaviour.<plugin>_model` | `subsense_bgs_runner.cpp`, `vibe_bgs_runner.cpp` | SuBSENSE's texture pattern, four-channel frames, a fixed clip's masks the same on every platform; ViBe's model made again for a new sample count, float frames refused |
-| `behaviour.<plugin>_gpu` | `subsense_bgs_gpu_runner.cpp`, `vibe_bgs_gpu_runner.cpp`, `display_gpu_harness.cpp` | SuBSENSE on the GPU: four-channel frames, 16-bit frames refused, each pixel's thresholds adapting as on the CPU, the detect mask. ViBe on the GPU: four-channel frames, padded rows, float frames refused, 16-bit colours told from the background as on the CPU. SKIP without a Vulkan device |
+| `behaviour.<plugin>_gpu` | `subsense_bgs_gpu_runner.cpp`, `vibe_bgs_gpu_runner.cpp`, `display_gpu_harness.cpp` | SuBSENSE on the GPU: four-channel frames, padded rows on the GPU, 16-bit frames refused, each pixel's thresholds adapting as on the CPU, the detect mask. ViBe on the GPU: four-channel frames, padded rows from the CPU or on the GPU, float frames refused, 16-bit colours told from the background as on the CPU. SKIP without a Vulkan device |
 | `nohardware.<plugin>` | `sdr_nohardware_runner.cpp` | SDR sources — no-device paths |
 | `stream.<plugin>` | `rtl_sdr_stream_runner.cpp`, `kraken_sdr_stream_runner.cpp`, `fake_rtlsdr.cpp` | rtl_sdr, nesdr and kraken_sdr streaming from a stand-in librtlsdr: the receiver opened, a block's levels, time, tuning, gain and sequence, what a node that falls behind loses |
+| `revive.kraken_sdr` | `kraken_sdr_revive_runner.cpp`, `fake_rtlsdr.cpp` | a receiver that goes quiet restarted, then reopened by its serial while the other four stream, at the gain the array is on. About 40 s: the watchdog waits 30 s between attempts |
+| `model.vibe` | `vibe_model_runner.cpp` | the ViBe model compiled in directly: its background image before the first frame, and after the sample count changes |
 | `models.<plugin>` | `nesdr_models_runner.cpp` | nesdr's per-model capability gating |
 | `display.<plugin>` | `adsb_display_runner.cpp` | waypoint round-trip, hostile inputs |
 | `display.<plugin>_view` | `adsb_display_view_runner.cpp` | where the map looks and what it draws there: zoom and radius, presses, drags and clicks, rings, tiles, the list |

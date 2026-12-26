@@ -1,5 +1,6 @@
 #include "display_gpu_harness.h"
 
+#include <gpu/gpu_host.h>
 #include <gpu/gpu_utils.h>
 
 #include <cstdlib>
@@ -188,6 +189,43 @@ bool record_gpu_gray(VulkanContext& ctx, spc::testing::PluginUnderTest& p, SpcDa
     for (uint32_t y = 0; y < f->height; ++y)
         std::memcpy(&out[static_cast<size_t>(y) * f->width], src + y * stride, f->width);
     return true;
+}
+
+LentFrame::LentFrame(VulkanContext& ctx, const std::vector<uint8_t>& px, uint32_t w, uint32_t h,
+                     uint32_t row_bytes, uint32_t stride, SpcPixelFormat format, uint64_t sequence)
+    : ctx_(ctx) {
+    frame.width = w;
+    frame.height = h;
+    frame.stride = row_bytes;
+    frame.format = format;
+    frame.sequence = sequence;
+    const VkDeviceSize bytes = (static_cast<VkDeviceSize>(stride) * h + 3) / 4 * 4;
+    void* map = nullptr;
+    if (!spc::gpu::create_buffer(ctx, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 buffer_, memory_) ||
+        vkMapMemory(ctx.device, memory_, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS)
+        return;
+    std::memset(map, 0xA5, static_cast<size_t>(bytes));
+    for (uint32_t y = 0; y < h; ++y)
+        std::memcpy(static_cast<uint8_t*>(map) + static_cast<size_t>(y) * stride,
+                    &px[static_cast<size_t>(y) * row_bytes], row_bytes);
+    vkUnmapMemory(ctx.device, memory_);
+    SpcGpuBuffer b{};
+    b.buffer = buffer_;
+    b.memory = memory_;
+    b.size = bytes;
+    b.width = w;
+    b.height = h;
+    b.stride = stride;
+    b.format = format;
+    frame.gpu_handle = spc::gpu::host_share_buffer(spc::gpu::host_device(ctx).context, &b, nullptr, 0);
+    frame.gpu_flags = SPC_GPU_FLAG_RESIDENT;
+}
+
+LentFrame::~LentFrame() {
+    if (frame.gpu_handle) spc::gpu::host_unshare_buffer(spc::gpu::host_device(ctx_).context, frame.gpu_handle);
+    spc::gpu::destroy_buffer(ctx_, buffer_, memory_);
 }
 
 double share_differing(const Image& a, const Image& b, int tol) {
