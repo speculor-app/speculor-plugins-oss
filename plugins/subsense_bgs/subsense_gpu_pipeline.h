@@ -120,11 +120,9 @@ private:
     VkPipeline init_pipeline_ = VK_NULL_HANDLE;
     VkPipeline process_pipeline_ = VK_NULL_HANDLE;
     VkPipeline update_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline pack_mask_pipeline_ = VK_NULL_HANDLE;  // wide uint32 -> packed GRAY8
     VkShaderEXT init_shader_ = VK_NULL_HANDLE;
     VkShaderEXT process_shader_ = VK_NULL_HANDLE;
     VkShaderEXT update_shader_ = VK_NULL_HANDLE;
-    VkShaderEXT pack_mask_shader_ = VK_NULL_HANDLE;
 
     // 5 buffers: input, bg_colors, bg_descs, detect_mask, output.
     // bufs_[0] (input, binding 0) and bufs_[4] (output, binding 4) are NO
@@ -137,19 +135,14 @@ private:
     VkBuffer bufs_[NUM_BUFFERS]{};
     VkDeviceMemory mems_[NUM_BUFFERS]{};
 
-    // packed GRAY8 output buffer (binding 5) — bound for descriptor validity
-    // (only written by the disabled wide-layout pack_mask shader).
-    VkBuffer packed_mask_buf_ = VK_NULL_HANDLE;
-    VkDeviceMemory packed_mask_mem_ = VK_NULL_HANDLE;
-
-    // binding 6: each pixel's thresholds, learning rate and foreground history
+    // binding 5: each pixel's thresholds, learning rate and foreground history
     VkBuffer state_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory state_mem_ = VK_NULL_HANDLE;
-    // binding 7: what a frame's first pass hands its second
+    // binding 6: what a frame's first pass hands its second
     VkBuffer scratch_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory scratch_mem_ = VK_NULL_HANDLE;
 
-    static constexpr int NUM_BINDINGS = 8;
+    static constexpr int NUM_BINDINGS = 7;
 
     // push descriptor buffer cache. Bindings 0 (input) and 4 (output) are
     // engine-ring slots re-pointed per frame; the rest are stable.
@@ -176,7 +169,6 @@ private:
     uint32_t pixel_count_ = 0;
     uint32_t plane_ = 0;
     uint32_t model_frames_ = 0;
-    bool use_wide_layout_ = false;
     bool initialized_ = false;
     bool model_initialized_ = false;
     bool mask_upload_needed_ = false;  // detect mask changed → re-upload once

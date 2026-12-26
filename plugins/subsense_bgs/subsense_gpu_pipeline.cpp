@@ -7,7 +7,6 @@
 #include "subsense_init_comp.spv.h"
 #include "subsense_process_comp.spv.h"
 #include "subsense_update_comp.spv.h"
-#include "subsense_pack_mask_comp.spv.h"
 
 #include <algorithm>
 #include <cstring>
@@ -24,8 +23,8 @@ bool SubsenseGpuPipeline::init(VulkanContext& ctx)
     if (!ctx.valid || !ctx.device) return false;
     if (!init_base(ctx)) return false;
 
-    // descriptor set layout: 8 storage buffers (input, bg_colors, bg_descs,
-    // detect_mask, output, packed_mask, state, scratch)
+    // descriptor set layout: 7 storage buffers (input, bg_colors, bg_descs,
+    // detect_mask, output, state, scratch)
     constexpr int TOTAL_BINDINGS = NUM_BINDINGS;
     desc_layout_ = ctx.has_push_descriptors
         ? spc::gpu::create_push_descriptor_layout(ctx, TOTAL_BINDINGS)
@@ -50,10 +49,6 @@ bool SubsenseGpuPipeline::init(VulkanContext& ctx)
             sizeof(subsense_update_comp_spv), pipeline_layout_, update_pipeline_))
     { destroy(ctx); return false; }
 
-    if (!spc::gpu::create_compute_pipeline(ctx, subsense_pack_mask_comp_spv,
-            sizeof(subsense_pack_mask_comp_spv), pipeline_layout_, pack_mask_pipeline_))
-    { destroy(ctx); return false; }
-
     if (ctx.has_shader_objects) {
         VkPushConstantRange push_range{};
         push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -64,8 +59,6 @@ bool SubsenseGpuPipeline::init(VulkanContext& ctx)
             sizeof(subsense_process_comp_spv), &desc_layout_, 1, &push_range, 1);
         update_shader_ = spc::gpu::create_shader_object(ctx, subsense_update_comp_spv,
             sizeof(subsense_update_comp_spv), &desc_layout_, 1, &push_range, 1);
-        pack_mask_shader_ = spc::gpu::create_shader_object(ctx, subsense_pack_mask_comp_spv,
-            sizeof(subsense_pack_mask_comp_spv), &desc_layout_, 1, &push_range, 1);
     }
 
     if (!ctx.has_push_descriptors)
@@ -98,7 +91,6 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
     spc::gpu::free_after_frames(ctx, pass, staging_mask_);
     for (int i = 0; i < NUM_BUFFERS; ++i)
         spc::gpu::free_after_frames(ctx, pass, bufs_[i], mems_[i]);
-    spc::gpu::free_after_frames(ctx, pass, packed_mask_buf_, packed_mask_mem_);
     spc::gpu::free_after_frames(ctx, pass, state_buf_, state_mem_);
     spc::gpu::free_after_frames(ctx, pass, scratch_buf_, scratch_mem_);
 
@@ -110,7 +102,6 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
     model_initialized_ = false;
     mask_upload_needed_ = true;  // mask buffer realloc'd → re-upload on next record
     pixel_count_ = width * height;
-    use_wide_layout_ = false;
 
     auto pixels = static_cast<VkDeviceSize>(width) * height;
     const VkDeviceSize plane = (pixels + 3) / 4 * 4;
@@ -156,12 +147,6 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
     if (!spc::gpu::create_buffer(ctx, scratch_bytes_, device_usage, device_mem, scratch_buf_, scratch_mem_))
     { width_ = 0; return false; }
 
-    // packed GRAY8 output buffer (binding 5) — bound for descriptor validity
-    if (!spc::gpu::create_buffer(ctx, mask_bytes_,
-                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                  device_mem, packed_mask_buf_, packed_mask_mem_))
-    { width_ = 0; return false; }
-
     // staging for the optional detect mask (binding 3 upload source). The input
     // frame upload + output mask download staging are engine-owned ring slots.
     if (!staging_mask_.allocate(ctx, mask_bytes_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
@@ -174,25 +159,23 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
     push_bufs_[2] = bufs_[2];        push_sizes_[2] = bg_desc_bytes_;
     push_bufs_[3] = bufs_[3];        push_sizes_[3] = mask_bytes_;
     push_bufs_[4] = VK_NULL_HANDLE;  push_sizes_[4] = mask_bytes_;
-    push_bufs_[5] = packed_mask_buf_; push_sizes_[5] = mask_bytes_;
-    push_bufs_[6] = state_buf_;      push_sizes_[6] = state_bytes_;
-    push_bufs_[7] = scratch_buf_;    push_sizes_[7] = scratch_bytes_;
+    push_bufs_[5] = state_buf_;      push_sizes_[5] = state_bytes_;
+    push_bufs_[6] = scratch_buf_;    push_sizes_[6] = scratch_bytes_;
 
-    // Non-push-descriptor path writes the stable bindings (1/2/3/5/6/7) once here;
+    // Non-push-descriptor path writes the stable bindings (1/2/3/5/6) once here;
     // bindings 0/4 are written per-frame in record()/record_init().
     if (!ctx.has_push_descriptors)
     {
-        const uint32_t bindings[6] = {1, 2, 3, 5, 6, 7};
-        VkDescriptorBufferInfo buf_infos[6]{};
+        const uint32_t bindings[5] = {1, 2, 3, 5, 6};
+        VkDescriptorBufferInfo buf_infos[5]{};
         buf_infos[0] = {bufs_[1], 0, bg_color_bytes_};
         buf_infos[1] = {bufs_[2], 0, bg_desc_bytes_};
         buf_infos[2] = {bufs_[3], 0, mask_bytes_};
-        buf_infos[3] = {packed_mask_buf_, 0, mask_bytes_};
-        buf_infos[4] = {state_buf_, 0, state_bytes_};
-        buf_infos[5] = {scratch_buf_, 0, scratch_bytes_};
+        buf_infos[3] = {state_buf_, 0, state_bytes_};
+        buf_infos[4] = {scratch_buf_, 0, scratch_bytes_};
 
-        VkWriteDescriptorSet writes[6]{};
-        for (int i = 0; i < 6; ++i)
+        VkWriteDescriptorSet writes[5]{};
+        for (int i = 0; i < 5; ++i)
         {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = desc_set_;
@@ -201,7 +184,7 @@ bool SubsenseGpuPipeline::prepare(VulkanContext& ctx, uint32_t width, uint32_t h
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &buf_infos[i];
         }
-        vkUpdateDescriptorSets(ctx.device, 6, writes, 0, nullptr);
+        vkUpdateDescriptorSets(ctx.device, 5, writes, 0, nullptr);
     }
 
     return true;
@@ -360,16 +343,6 @@ bool SubsenseGpuPipeline::record(VulkanContext& ctx, VkCommandBuffer cmd,
                          push_bufs_, push_sizes_, NUM_BINDINGS,
                          pc, (pixel_count_ + 1023) / 1024, 1);
     if (model_frames_ < 5) ++model_frames_;
-
-    if (use_wide_layout_) {
-        barrier_compute_to_compute();
-        uint32_t pack_words  = (pixel_count_ + 3) / 4;
-        uint32_t pack_groups = (pack_words + 255) / 256;
-        cmd_dispatch_compute(ctx, pack_mask_pipeline_, pack_mask_shader_,
-                             pipeline_layout_, desc_set_,
-                             push_bufs_, push_sizes_, NUM_BINDINGS,
-                             params, pack_groups, 1);
-    }
     return true;
 }
 
@@ -381,16 +354,12 @@ void SubsenseGpuPipeline::destroy(VulkanContext& ctx)
     staging_mask_.destroy(ctx);
     for (int i = 0; i < NUM_BUFFERS; ++i)
         spc::gpu::destroy_buffer(ctx, bufs_[i], mems_[i]);
-    spc::gpu::destroy_buffer(ctx, packed_mask_buf_, packed_mask_mem_);
     spc::gpu::destroy_buffer(ctx, state_buf_, state_mem_);
     spc::gpu::destroy_buffer(ctx, scratch_buf_, scratch_mem_);
 
     spc::gpu::destroy_shader_object(ctx, init_shader_); init_shader_ = VK_NULL_HANDLE;
     spc::gpu::destroy_shader_object(ctx, process_shader_); process_shader_ = VK_NULL_HANDLE;
     spc::gpu::destroy_shader_object(ctx, update_shader_); update_shader_ = VK_NULL_HANDLE;
-    spc::gpu::destroy_shader_object(ctx, pack_mask_shader_); pack_mask_shader_ = VK_NULL_HANDLE;
-    if (pack_mask_pipeline_ != VK_NULL_HANDLE)
-    { vkDestroyPipeline(ctx.device, pack_mask_pipeline_, nullptr); pack_mask_pipeline_ = VK_NULL_HANDLE; }
     if (update_pipeline_ != VK_NULL_HANDLE)
     { vkDestroyPipeline(ctx.device, update_pipeline_, nullptr); update_pipeline_ = VK_NULL_HANDLE; }
     if (process_pipeline_ != VK_NULL_HANDLE)

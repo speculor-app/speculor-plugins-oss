@@ -1,6 +1,7 @@
 // subsense_bgs on the GPU: a four-channel frame is read as its three colours,
-// a frame of 16-bit levels is refused rather than read as bytes, and each
-// pixel's sensitivity adapts as it does on the CPU.
+// a frame on the GPU whose rows are padded is read by its rows, a frame of
+// 16-bit levels is refused rather than read as bytes, and each pixel's
+// sensitivity adapts as it does on the CPU.
 //
 // usage: spc_subsense_bgs_gpu_tests <path-to-subsense_bgs>
 // SKIPs (exit 0) without a Vulkan device.
@@ -90,6 +91,19 @@ public:
         return m;
     }
 
+    // record_gpu over a packed RGB24 frame `px` lent on the GPU with padded rows
+    std::vector<uint8_t> lent_mask(VulkanContext& ctx, const std::vector<uint8_t>& px, uint32_t stride,
+                                   uint64_t sequence, int& rc)
+    {
+        display_test::LentFrame in(ctx, px, kW, kH, kW * 3, stride, SPC_PIXEL_FORMAT_RGB24, sequence);
+        SpcData data{};
+        data.type = SPC_DATA_FRAME;
+        data.frame = &in.frame;
+        std::vector<uint8_t> m;
+        if (!in.ok() || !display_test::record_gpu_gray(ctx, p_, &data, 1, 2, rc, m)) m.clear();
+        return m;
+    }
+
     // process() over a frame of `px`: the CPU's mask, empty when none came
     std::vector<uint8_t> cpu_mask(std::vector<uint8_t>& px, SpcPixelFormat format, uint32_t bytes,
                                   uint64_t sequence, std::vector<uint8_t>* detect = nullptr)
@@ -160,6 +174,22 @@ void four_channels_are_read_as_three(const std::string& path, VulkanContext& ctx
     }
     check(found > 32, "the block is found in colour (" + std::to_string(found) + " of its 64 pixels)");
     check(same, "is masked as the same frame without its fourth channel");
+}
+
+void padded_rows_on_the_gpu_are_read_by_row(const std::string& path, VulkanContext& ctx)
+{
+    std::printf("a frame on the GPU whose rows are padded\n");
+    Node packed, padded;
+    if (!packed.open(path) || !padded.open(path)) return check(false, "opens");
+    bool same = true;
+    for (uint32_t i = 0; i < 8; ++i) {
+        auto px = clip_frame(i, 3);
+        int rc_a = -1, rc_b = -1;
+        const auto ma = packed.mask(ctx, px, SPC_PIXEL_FORMAT_RGB24, 3, i, rc_a);
+        const auto mb = padded.lent_mask(ctx, px, kW * 3 + 12, i, rc_b);
+        same = same && rc_a == 0 && rc_b == 0 && !ma.empty() && ma == mb;
+    }
+    check(same, "is masked as the same frame with its rows packed");
 }
 
 void sixteen_bits_are_refused(const std::string& path, VulkanContext& ctx)
@@ -376,6 +406,7 @@ int main(int argc, char** argv)
     }
     const std::string path = argv[1];
     four_channels_are_read_as_three(path, *ctx);
+    padded_rows_on_the_gpu_are_read_by_row(path, *ctx);
     sixteen_bits_are_refused(path, *ctx);
     thresholds_tighten_on_a_still_background(path, *ctx, SPC_PIXEL_FORMAT_RGB24, 3, "a still background in colour");
     thresholds_tighten_on_a_still_background(path, *ctx, SPC_PIXEL_FORMAT_GRAY8, 1, "a still background in grey");

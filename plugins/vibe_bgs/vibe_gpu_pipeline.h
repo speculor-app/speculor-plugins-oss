@@ -121,17 +121,9 @@ private:
     VkPipeline init_pipeline_ = VK_NULL_HANDLE;
     VkPipeline process_pipeline_ = VK_NULL_HANDLE;
 
-    // pipelines — wide layout (uint32 per pixel, no atomics — preferred)
-    VkPipeline init_wide_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline process_wide_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline pack_mask_pipeline_ = VK_NULL_HANDLE;  // wide uint32 → packed GRAY8
-
     // shader objects (VK_EXT_shader_object)
     VkShaderEXT init_shader_ = VK_NULL_HANDLE;
     VkShaderEXT process_shader_ = VK_NULL_HANDLE;
-    VkShaderEXT init_wide_shader_ = VK_NULL_HANDLE;
-    VkShaderEXT process_wide_shader_ = VK_NULL_HANDLE;
-    VkShaderEXT pack_mask_shader_ = VK_NULL_HANDLE;
 
     // GPU buffers (device-local). bg_model/detect_mask stay SINGLE: bg_model
     // is genuine cross-frame state, detect_mask is an optional NON_BLOCKING
@@ -147,14 +139,13 @@ private:
     VkDeviceMemory bg_model_mem_ = VK_NULL_HANDLE;
     VkBuffer detect_mask_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory detect_mask_mem_ = VK_NULL_HANDLE;
-    VkBuffer packed_mask_buf_ = VK_NULL_HANDLE;   // packed GRAY8 output (binding 4, wide layout only)
-    VkDeviceMemory packed_mask_mem_ = VK_NULL_HANDLE;
 
     // push descriptor buffer cache. Bindings 0 (input) and 2 (output) are
     // engine-ring slots re-pointed at the top of every record()/record_init();
-    // bindings 1/3/4 are the stable plugin-owned buffers set in prepare().
-    VkBuffer push_bufs_[5] = {};
-    VkDeviceSize push_sizes_[5] = {};
+    // bindings 1/3 are the stable plugin-owned buffers set in prepare().
+    static constexpr uint32_t NUM_BINDINGS = 4;
+    VkBuffer push_bufs_[NUM_BINDINGS] = {};
+    VkDeviceSize push_sizes_[NUM_BINDINGS] = {};
 
     // staging buffer for the optional detect_mask (host-visible, mapped). The
     // input upload staging is now engine-owned (the upload ring slot).
@@ -168,8 +159,6 @@ private:
     int input_channels_ = 0;
     int bytes_per_channel_ = 0;
     int bg_samples_ = 0;
-    uint32_t pixel_count_ = 0;
-    bool use_wide_layout_ = false;
     bool initialized_ = false;
     bool model_initialized_ = false;
     bool mask_upload_needed_ = false;  // detect mask changed → re-upload once
@@ -177,7 +166,7 @@ private:
     // cached buffer sizes
     VkDeviceSize frame_byte_size_ = 0;   // input frame in bytes
     VkDeviceSize mask_byte_size_ = 0;    // detection mask in bytes
-    VkDeviceSize output_buf_size_ = 0;   // output device buffer size (wide or packed)
+    VkDeviceSize output_buf_size_ = 0;   // output device buffer size
     VkDeviceSize staging_out_size_ = 0;  // output staging buffer size
 };
 

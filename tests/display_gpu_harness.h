@@ -37,6 +37,27 @@ bool record_gpu(spc::gpu::VulkanContext& ctx, spc::testing::PluginUnderTest& p, 
 bool record_gpu_gray(spc::gpu::VulkanContext& ctx, spc::testing::PluginUnderTest& p, SpcData* inputs,
                      uint32_t input_count, uint32_t output_count, int& rc, std::vector<uint8_t>& out);
 
+// `px`, whose rows are `row_bytes` long, lent on the GPU with its rows `stride`
+// bytes apart, as a drawing plugin upstream lends its padded output. The frame
+// itself says packed rows, as the one the engine hands on does.
+class LentFrame {
+public:
+    LentFrame(spc::gpu::VulkanContext& ctx, const std::vector<uint8_t>& px, uint32_t w, uint32_t h,
+              uint32_t row_bytes, uint32_t stride, SpcPixelFormat format, uint64_t sequence);
+    ~LentFrame();
+    LentFrame(const LentFrame&) = delete;
+    LentFrame& operator=(const LentFrame&) = delete;
+
+    bool ok() const { return frame.gpu_handle != 0; }
+
+    SpcFrame frame{};
+
+private:
+    spc::gpu::VulkanContext& ctx_;
+    VkBuffer buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory memory_ = VK_NULL_HANDLE;
+};
+
 // share of the pixels whose channels differ by more than `tol`; 1 for different sizes
 double share_differing(const Image& a, const Image& b, int tol);
 
