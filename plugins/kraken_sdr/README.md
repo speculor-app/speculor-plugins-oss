@@ -21,10 +21,11 @@ sample-sync + eigen-decomposition phase/amplitude calibration that KrakenRF's
 Heimdall DAQ does. What it guarantees is *clean, frequency-coherent capture*:
 
 - all five tuners on the same center frequency, sample rate, gain and PPM;
-- **dithering forced off** (dithering breaks phase coherence);
+- **dithering off** unless the `dithering` parameter turns it on (dithering breaks
+  phase coherence);
 - the five async reads started back-to-back (near-simultaneous);
-- **lock-stepped, equal-size blocks** — a block is emitted only when *every* channel
-  has a full batch buffered, and all five ports carry the **same `sequence` and
+- **lock-stepped, equal-size blocks** — a block is emitted only when *every* healthy
+  channel has a full batch buffered, and all five ports carry the **same `sequence` and
   `timestamp_ns`** so a downstream node can pair samples of the same block.
 
 ### Why this is fine for passive radar
@@ -66,8 +67,8 @@ Changing `sample_rate` or `bandwidth` while streaming logs a warning: a rate cha
 soft-resets each channel's demodulator at a different instant, and a bandwidth change
 re-tunes each PLL (the filter moves the IF) at a new random phase — either way the
 array's alignment/phase calibration is stale until the calibrator's next pass. A
-`center_freq` change is detected by the calibrator itself (the new frequency arrives
-in the block metadata) and forces a recalibration automatically.
+`center_freq` or `sample_rate` change is detected by the calibrator itself (the new
+value arrives in the block metadata) and forces a recalibration automatically.
 
 ## Outputs
 
@@ -85,7 +86,7 @@ clock.
 
 The plugin detects a single Kraken by matching the five RTL-SDR serial strings
 `"1000".."1004"` and mapping **channel k → serial 1000+k**. If not all five are
-present it produces nothing and logs the shortfall; a **Scan** re-runs detection.
+present it produces nothing and logs the shortfall; every **Start** detects them again.
 `relax_serial_match` is a best-effort fallback for reflashed units (uses the first
 five enumerated devices, in which case the reference-channel mapping is not
 guaranteed). Multiple Krakens on one host are unsupported (their serials collide).
@@ -163,7 +164,7 @@ Stop; Stop clears each dongle's own GPIO 0 as part of the guarded teardown).
 
 ```
 kraken_sdr ──iq_ch0 (ref)──┐
-           ──iq_ch1..4─────┴──► range_doppler ──► 2D CFAR / detection ──► renderer
+           ──iq_ch1..4─────┴──► range_doppler ──► pr_tracker ──► pr_map
 ```
 
 `range_doppler` (the PR correlator) is a separate plugin; `kraken_sdr`'s aligned

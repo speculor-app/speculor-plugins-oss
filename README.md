@@ -19,17 +19,19 @@ the public Speculor SDK exactly like any other plugin.
 | **vibe_bgs** | frame → frame | ViBe background subtraction (CPU + Vulkan GPU) | Apache-2.0; LITIV-derived; **ViBe is patent-encumbered** in some jurisdictions |
 | **subsense_bgs** | frame → frame | SuBSENSE background subtraction (CPU + Vulkan GPU) | Apache-2.0; LITIV-derived |
 | **rtl_sdr** | — → signal | RTL-SDR I/Q source (data-source plugin — captured by session recording, driven by reinjection replay) | Apache-2.0 plugin code; links **librtlsdr (GPL-2.0+)** at runtime |
-| **nesdr** | — → signal | NooElec NESDR I/Q source: same ports and parameters as `rtl_sdr`, but gates each hardware control on a per-model capability table, so a board without a Q-branch, a bias tee or an E4000 never gets told it has one. **Experimental — never run against a NESDR;** the table is built from published specs, use `rtl_sdr` for a tested path | Apache-2.0 plugin code; links **librtlsdr (GPL-2.0+)** at runtime |
+| **nesdr** | — → signal | NooElec NESDR I/Q source: same ports and parameters as `rtl_sdr`, plus the model and the E4000's IF gain stage, but gates each hardware control on a per-model capability table, so a board without a Q-branch, a bias tee or an E4000 never gets told it has one. **Experimental — never run against a NESDR;** the table is built from published specs, use `rtl_sdr` for a tested path | Apache-2.0 plugin code; links **librtlsdr (GPL-2.0+)** at runtime |
 | **kraken_sdr** | — → 5× signal | KrakenSDR 5-channel coherent RTL-SDR array source (data-source plugin; reuses the `rtl_sdr` device layer) | Apache-2.0 plugin code; links **librtlsdr (GPL-2.0+)** at runtime |
 | **adsb_display** | table → frame | Interactive ADS-B map (CPU + Vulkan GPU): slippy-map tiles, aircraft markers with type-specific silhouettes, airspace and airport layers, trails, tooltips and an aircraft list | **GPL-3.0** — the only copyleft plugin here; marker artwork derives from [tar1090](https://github.com/wiedehopf/tar1090) |
 
 > **Linux: `rtl_sdr`, `nesdr` and `kraken_sdr` need librtlsdr installed separately.** It
 > is `dlopen`ed at runtime rather than linked, so it is in no Speculor archive
 > and the plugins load fine without it — they simply report no devices. Install
-> it with `sudo apt install librtlsdr0` (Debian/Ubuntu), `sudo dnf install
-> rtl-sdr` (Fedora) or `sudo pacman -S rtl-sdr` (Arch). The plugins log the same
-> hint when it is missing. Windows ships `rtlsdr.dll` in the bundle's `vendor/`
-> folder, so nothing extra is needed there.
+> it with `sudo apt install librtlsdr-dev` (Debian/Ubuntu), `sudo dnf install
+> rtl-sdr-devel` (Fedora) or `sudo pacman -S rtl-sdr` (Arch). The plugins look
+> for `librtlsdr.so.0`, then `librtlsdr.so`. Newer distributions, Ubuntu 24.04
+> among them, have `librtlsdr.so.2`, and only the development package adds the
+> second name. Windows ships `rtlsdr.dll` in the bundle's `vendor/` folder, so
+> nothing extra is needed there.
 
 The ViBe/SuBSENSE CPU algorithms live under `common/bgs/` (derived from the
 [LITIV Framework](https://github.com/plstcharles/litiv), © 2015 Pierre-Luc
@@ -43,27 +45,33 @@ ships no LITIV-derived code.
    [speculor-sdk-dist releases](https://github.com/speculor-app/speculor-sdk-dist/releases)
    and extract it. It is self-contained (ships OpenCV, FFmpeg, Vulkan, spclib + the
    CMake config/helpers) — you need only CMake ≥ 3.24, Ninja and a C++20 compiler.
-   The current plugins require an SDK bundle **≥ 1.0.0** (they are built against the
-   plugin boundary of `SPC_ABI` 1, `speculor/plugin.h`), and load in Speculor 0.32.0
-   and later.
+   The plugins build with SDK **1.0.0** or later. Speculor loads only plugins of its
+   own plugin ABI (`SPC_ABI` in `speculor/plugin.h`), so take the bundle that matches
+   yours: 1.2.0 for Speculor 0.32.0 and 0.33.0 (ABI 1), 2.0.0 for the releases after
+   them (ABI 2).
 
 2. **Build**, pointing `CMAKE_PREFIX_PATH` at the extracted folder:
 
    ```bash
-   cmake -S . -B build -G Ninja \
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
      -DCMAKE_PREFIX_PATH=/path/to/SpeculorSDK-<ver>-<platform>
    cmake --build build
    ```
 
    > **Linux:** the BGS plugins link `spclib`, which pulls the SDK's VA-API-enabled
-   > FFmpeg — install the system libraries first:
+   > FFmpeg, and `adsb_display` links libcurl — install the system libraries first:
    > ```bash
-   > sudo apt-get install -y libva-dev libdrm-dev
+   > sudo apt-get install -y libva-dev libdrm-dev libcurl4-openssl-dev
    > ```
    > `std::execution::par` in ViBe needs TBB on libstdc++ (`libtbb-dev`).
 
-   > **rtl_sdr:** `RtlSdr.cmake` downloads `rtl-sdr.h` (and, on Windows, the prebuilt
-   > `rtlsdr.dll`) at configure time. Offline / no system header → the plugin self-skips.
+   > **rtl_sdr, nesdr, kraken_sdr:** `RtlSdr.cmake` downloads `rtl-sdr.h` (and, on
+   > Windows, the prebuilt `rtlsdr.dll`) at configure time. Offline / no system header →
+   > the plugins self-skip.
+
+   > **adsb_display:** `OpenAIP.cmake` downloads the airspace and airport data at
+   > configure time, with a free OpenAIP API key in `OPENAIP_API_KEY` (`-D` or the
+   > environment). Without a key those two layers are empty.
 
 3. **Copy the built plugins** from `build/plugins/` into Speculor's `plugins/`
    directory and restart the app.
