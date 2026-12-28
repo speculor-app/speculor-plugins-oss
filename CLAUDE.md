@@ -81,7 +81,7 @@ include trees are disjoint, so there is no collision.
 
 ## Tests
 
-`-DSPECULOR_BUILD_TESTS=ON` builds `tests/`; run with `ctest --test-dir build --output-on-failure`. Every one runs on both platforms in CI, and `Build (Linux)` / `Build (Windows)` are required checks.
+`-DSPECULOR_BUILD_TESTS=ON` builds `tests/`; run with `ctest --test-dir build --output-on-failure`, with the SDK's `bin` on `PATH` on Windows or its `lib` on `LD_LIBRARY_PATH` on Linux, as CI does. Every one runs on both platforms in CI, and `Build (Linux)` / `Build (Windows)` are required checks.
 
 The app's nightly also runs this suite under ASan + UBSan (`build.sh --sanitize=address --plugin-tests`, in `build-asan/plugins-oss-build`). It builds against the SDK's source rather than a bundle, instrumented and without LTO, so that tree configures the plugins with `SPC_ENABLE_IPO=OFF`. A UBSan report or a leak fails its test there; leaks in third-party code are listed, with their reasons, in the app's `tests/lsan.supp`.
 
