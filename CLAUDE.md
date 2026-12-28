@@ -4,9 +4,9 @@
 
 Speculor — and everything under it (`speculor-app`, `speculor-sdk`, `speculor-plugins`, `speculor-plugins-oss`) — is a **generic, multi-purpose pipeline engine for multi-sensor / multi-camera fusion**, not a single-machine tool. Design, optimize, and review accordingly:
 
-- **Must run on any hardware.** Performance has to hold across the whole range — low-end CPUs and integrated GPUs through high-end discrete GPUs, plus headless / edge boxes. **Never assume a powerful machine.** "It runs fine on the dev's box" is not the bar; the constrained low end and many-stream load are first-class targets.
-- **Many sensors at once.** The common deployment joins *many* concurrent cameras/sensors into one pipeline, so every per-stream cost is multiplied. Avoid redundant work, per-frame allocations, busy-waits, and contention on shared resources (GPU queues, VRAM, memory bandwidth, threads) — they all scale with sensor count.
-- **Optimize for the constrained case.** Weigh designs against the low-end / high-fan-in deployment, not the developer's high-end GPU. If a choice trades generality or low-end performance for peak-machine speed, surface the tradeoff rather than assuming the strong hardware.
+- **Must run on any hardware.** Every feature works, or degrades with a clear message, from low-end CPUs and integrated GPUs through high-end discrete GPUs, plus headless / edge boxes. "It runs fine on the dev's box" is not the bar: if a choice works only on strong hardware, surface the tradeoff rather than assuming it.
+- **The typical deployment is one to four cameras of 4 MP or more, 4K among them.** Each frame's latency comes first: spending more CPU, GPU or power to cut it is the right trade, so a frame's work runs in parallel where that helps. Judge and benchmark at 4 MP and 4K with one to four streams, not at 1080p or at high stream counts.
+- **Per-stream costs stay low**, so that more sensors degrade gracefully. Avoid redundant work, per-frame allocations, busy-waits, and contention on shared resources (GPU queues, VRAM, memory bandwidth, threads).
 
 ## Workflow rules
 
@@ -41,27 +41,32 @@ common/bgs/        # LITIV-derived CPU algorithm sources (Apache-2.0, © 2015 P-
 plugins/
   vibe_bgs/        # ViBe BGS plugin (CPU + Vulkan GPU)
   subsense_bgs/    # SuBSENSE BGS plugin (CPU + Vulkan GPU)
-  rtl_sdr/         # RTL-SDR I/Q source — source plugin (SPC_NODE_SOURCE, needs SDK ≥ 0.58.0); links librtlsdr GPL-2.0+ at runtime
-  nesdr/           # NooElec NESDR I/Q source; compiles rtl_sdr's device layer. Same ports/params/vtable as
-                   #   rtl_sdr, but gates each hardware control on a per-model capability table (nesdr_models.*).
+  rtl_sdr/         # RTL-SDR I/Q source — source plugin (SPC_NODE_SOURCE); links librtlsdr GPL-2.0+ at runtime
+  nesdr/           # NooElec NESDR I/Q source; compiles rtl_sdr's device layer. Same ports/params as rtl_sdr plus
+                   #   model and if_gain_stage, but gates each hardware control on a per-model capability table
+                   #   (nesdr_models.*).
                    #   SPC_MATURITY_EXPERIMENTAL: never run against a NESDR — the table comes from NooElec's
                    #   published specs, and the tests only prove the plugin gates what its own table claims.
                    #   The assumptions are enumerated in its README; check them before trusting a profile
   kraken_sdr/      # KrakenSDR 5-channel coherent RTL-SDR array source (5 signal ports); compiles rtl_sdr's device layer; links librtlsdr GPL-2.0+ at runtime
-  adsb_display/    # ADS-B map (CPU + Vulkan GPU; GPL-3.0). Draws one spc::draw::DrawList (needs SDK >= 0.60.0) with
+  adsb_display/    # ADS-B map (CPU + Vulkan GPU; GPL-3.0). Draws one spc::draw::DrawList with
                    #   CpuDrawer in process() or GpuDrawer in record_gpu(); the static layers (tiles, airspace,
                    #   airports, rings) are drawn on the CPU only when the view changes, and reach the GPU as one Image
   cmake/           # FindRtlSdr.cmake (header locator) + RtlSdr.cmake (downloader)
+cmake/deps/        # OpenAIP.cmake: fetches adsb_display's airport and airspace data (needs OPENAIP_API_KEY)
+scripts/           # bundles.yaml (which bundle ships each plugin) + the scripts that prepare adsb_display's data
+tests/             # see Tests below
 ```
 
 ## Build
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/SpeculorSDK-<ver>-<platform>
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/SpeculorSDK-<ver>-<platform>
 cmake --build build
 ```
 
-Output: `build/plugins/` (set via `SPC_PLUGIN_OUTPUT_DIR`). No vcpkg — the SDK bundle
+Output: `build/plugins/<bundle>/` (the root set via `SPC_PLUGIN_OUTPUT_DIR`, each plugin's
+bundle in `CMakeLists.txt`, in sync with `scripts/bundles.yaml`). No vcpkg — the SDK bundle
 is self-contained.
 
 ## How the BGS plugins consume the SDK
@@ -80,7 +85,7 @@ include trees are disjoint, so there is no collision.
 
 The app's nightly also runs this suite under ASan + UBSan (`build.sh --sanitize=address --plugin-tests`, in `build-asan/plugins-oss-build`). It builds against the SDK's source rather than a bundle, instrumented and without LTO, so that tree configures the plugins with `SPC_ENABLE_IPO=OFF`. A UBSan report or a leak fails its test there; leaks in third-party code are listed, with their reasons, in the app's `tests/lsan.supp`.
 
-**The plugin list is explicit, and that is the trap.** `tests/CMakeLists.txt` holds a `_candidates` list filtered through `if(TARGET ...)` — the filter exists so a plugin held back by the release gate drops out instead of failing the configure, *not* to discover new plugins. Nothing warns you about a plugin you never added; it is simply never tested, which reads exactly like a plugin that passes. (`speculor-plugins` auto-discovers instead, because at ~140 plugins a hand-written list would be stale within a week.)
+**The plugin list is explicit, and that is the trap.** `tests/CMakeLists.txt` holds a `_candidates` list filtered through `if(TARGET ...)` — the filter exists so a plugin held back by the release gate drops out instead of failing the configure, *not* to discover new plugins. Nothing warns you about a plugin you never added; it is simply never tested, which reads exactly like a plugin that passes. (`speculor-plugins` auto-discovers instead, because at ~150 plugins a hand-written list would be stale within a week.)
 
 Each tier is registered per plugin so a failure names the plugin:
 
@@ -110,4 +115,6 @@ It arrives with the bundle CI already downloads — but a harness fix only reach
 `.github/workflows/build.yml` downloads the latest published SDK bundle from
 `speculor-sdk-dist`, builds the plugins on Windows + Linux, and runs `ctest`.
 The SDK's release workflow starts it on `main` once a new bundle is published,
-so a break the new SDK brings shows on release day.
+so a break the new SDK brings shows on release day. `shape-drift.yml` converts
+tar1090's aircraft shapes again every Monday and fails when the committed
+`aircraft_shapes.h` differs.

@@ -11,11 +11,12 @@ model's board actually provides.
 > tuned a PLL, or produced a sample from silicon.
 >
 > What *is* verified is the software contract: the plugin loads, is ABI-honest,
-> survives the no-device lifecycle paths, and its capability table gates the
-> right controls for the right models (three automated tests, all hardware-free
-> — see [Testing](#testing)). The streaming path is inherited essentially
-> unchanged from `rtl_sdr`, which *is* hardware-validated, but "inherited from
-> working code" is an argument, not a test.
+> survives the no-device lifecycle paths, streams from a stand-in librtlsdr, and
+> its capability table gates the right controls for the right models (four
+> automated tests, all hardware-free — see [Testing](#testing)). The streaming
+> path is inherited essentially unchanged from `rtl_sdr`, which *is*
+> hardware-validated, but "inherited from working code" is an argument, not a
+> test.
 >
 > Everything below marked **assumed** comes from NooElec's published product
 > pages or from reading librtlsdr, not from measurement. The descriptor declares
@@ -33,7 +34,7 @@ model's board actually provides.
 | **Maturity** | `SPC_MATURITY_EXPERIMENTAL` — untested against hardware |
 | **Output** | `iq_out` — `SPC_DATA_SIGNAL`, fields `i`/`q` (`INT16`) |
 | **Inputs** | none; the implicit control input is port 0 |
-| **Flags** | `data_source`, `streaming` |
+| **Traits** | `SPC_NODE_SOURCE` |
 | **Runtime dep** | `librtlsdr`, loaded via `LoadLibrary`/`dlopen` |
 
 ## Why this exists alongside `rtl_sdr`
@@ -47,7 +48,7 @@ something actively harmful rather than nothing:
   `rtlsdr_set_offset_tuning()` straight to `rtlsdr_set_bias_tee()` and returns
   −2 (`src/librtlsdr.c`). Since almost every NESDR is R820T2, ticking "Offset
   Tuning" puts voltage on the antenna port. Real offset tuning exists only on
-  the E4000, so this plugin enables the control on XTR bodies and nowhere else.
+  the E4000, so this plugin enables the control on E4000 profiles and nowhere else.
 - **Direct sampling below 24 MHz is forced on.** `rtl_sdr` treats "not an
   RTL-SDR Blog V4" as "V3, so auto-enable the Q-ADC for HF". Of the NESDR line
   only the SMArt v5 has a wired Q-branch; on the rest that tunes the receiver to
@@ -139,6 +140,7 @@ Standard `sdr_params.h` names throughout, so a saved pipeline can swap this
 source for any other SDR source, and `sdr_control` drives it over the control
 port with no special-casing.
 
+**Device** — `device`.
 **Tuning** — `center_freq`, `sample_rate`, `bandwidth`.
 **Gain** — `agc_enabled`, `mgc_gain` (dB, snapped to the nearest hardware step).
 **Hardware** — `model`, `direct_sampling`, `offset_tuning`, `bias_tee`,
@@ -146,9 +148,10 @@ port with no special-casing.
 
 A control the resolved board does not have reads `SPC_PARAM_FLAG_DISABLED` (the
 plugin tells the host with `set_disabled` once the model is known), and a set of
-one is logged and **not stored**: the plugin hands the host back the value still
+one is **not stored**: the plugin hands the host back the value still
 in force (`host.set_int` / `set_choice`) — quietly keeping it would hand the next
-`start()` a setting the board does not have.
+`start()` a setting the board does not have. A refused `direct_sampling`,
+`offset_tuning` or `bias_tee` is logged too.
 
 `center_freq` is clamped to the profile's range when applied, with a warning
 logged once per distinct request rather than once per retune. The requested
@@ -176,26 +179,28 @@ makes AGC-on behave the same from a cold start as from a live toggle.
 ctest --test-dir build -R nesdr --output-on-failure
 ```
 
-Three tests, all hardware-free:
+Four tests, all hardware-free:
 
 | Test | Covers |
 |---|---|
 | `conformance.nesdr` | loadable, ABI-honest descriptor and parameters |
 | `nohardware.nesdr` | scan with nothing attached, repeated scans, start with no device, two-phase stop, restart |
+| `stream.nesdr` | streaming from a stand-in librtlsdr: the receiver opened, a block's levels, time, tuning, gain and sequence, what a node that falls behind loses |
 | `models.nesdr` | the capability table — 15 profiles × 6 gates |
 
 `models.nesdr` is the one that matters here, since the gating *is* the plugin.
 It drives the exported vtable only, restates the expected table independently of
 the plugin's own (a test deriving expectations from the code it checks would
-pass for any table), and asserts both halves of each gate: the return code, and
-that a rejected set left the stored value untouched.
+pass for any table), and asserts both halves of each gate: a control the board
+has stores the requested value, and a rejected set leaves the stored value
+untouched.
 
 **What these tests cannot tell you.** They prove the plugin is internally
 consistent — that it gates the controls its table says it should. They say
 nothing about whether the *table* matches reality, which is the entire content
 of [Assumptions](#assumptions-this-plugin-is-built-on). A model profiled with
-the wrong tuner or a bias tee it does not have passes all three tests. Nothing
-here opens a device, tunes, or reads a sample.
+the wrong tuner or a bias tee it does not have passes all four tests. Nothing
+here opens a real device, tunes one, or reads a sample from it.
 
 ## Assumptions this plugin is built on
 
@@ -285,7 +290,8 @@ In order, because each step gates the next:
    a bug.
 4. **Are the gates right for this body?** On an R820T2 model, `offset_tuning`,
    `bias_tee`, `direct_sampling`, `if_gain` and `if_gain_stage` should all read
-   disabled, and `dithering` live. Checks assumptions 3, 4 and 7.
+   disabled (`direct_sampling` is live on a SMArt v5), and `dithering` live.
+   Checks assumptions 3, 4 and 7.
 5. **Below the floor.** Tune under the model's minimum (e.g. 20 MHz on a
    Nano 3): it should clamp with a warning and **not** flip to Q-ADC direct
    sampling. That is the specific `rtl_sdr` behaviour this plugin exists to
@@ -301,7 +307,7 @@ In order, because each step gates the next:
 
 `librtlsdr` is `dlopen`/`LoadLibrary`-loaded at runtime, never linked. The
 plugin therefore always loads; without the library it simply reports **no
-devices** and logs a one-time hint. An empty device list is the symptom to
+devices** and logs a hint at every scan. An empty device list is the symptom to
 look for.
 
 ### Windows
@@ -326,8 +332,8 @@ statically, so no further runtime is needed.
 Install from your package manager, then restart the app:
 
 ```bash
-sudo apt install librtlsdr0      # Debian / Ubuntu
-sudo dnf install rtl-sdr         # Fedora
+sudo apt install librtlsdr-dev   # Debian / Ubuntu
+sudo dnf install rtl-sdr-devel   # Fedora
 sudo pacman -S rtl-sdr           # Arch
 ```
 
@@ -346,14 +352,7 @@ Two further steps are usually needed:
   sudo rmmod dvb_usb_rtl28xxu      # for the current session
   ```
 
-The plugin looks for `librtlsdr.so.0` first, then `librtlsdr.so`, so a
-`-dev`-only install without the runtime SONAME will not be found.
-
-### macOS
-
-```bash
-brew install librtlsdr
-```
-
-Nothing is vendored for macOS, and no NESDR has been tested there.
+The plugin looks for `librtlsdr.so.0` first, then `librtlsdr.so`. Newer
+distributions, Ubuntu 24.04 among them, have `librtlsdr.so.2`, and only the
+development package adds the second name.
 
