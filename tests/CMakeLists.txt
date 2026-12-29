@@ -163,7 +163,7 @@ if(_sdr)
 endif()
 
 # ── RTL-SDR sources streaming from a stand-in librtlsdr ──────────────
-# fake_rtlsdr is linked into the test as rtlsdr.dll / librtlsdr.so.0, so the
+# fake_rtlsdr is linked into the test as rtlsdr.dll / librtlsdr.so.2, so the
 # plugin's load of librtlsdr by name finds it already loaded. The tests share a
 # folder of their own with it, away from the real rtlsdr.dll and the other tests.
 set(_rtl "")
@@ -179,7 +179,7 @@ if(_rtl OR TARGET kraken_sdr)
     target_compile_definitions(fake_rtlsdr PRIVATE FAKE_RTLSDR_BUILD)
     set_target_properties(fake_rtlsdr PROPERTIES
         OUTPUT_NAME rtlsdr
-        SOVERSION 0
+        SOVERSION 2
         RUNTIME_OUTPUT_DIRECTORY ${_fake_dir}
         LIBRARY_OUTPUT_DIRECTORY ${_fake_dir}
     )

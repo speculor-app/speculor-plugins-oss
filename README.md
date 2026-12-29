@@ -28,10 +28,11 @@ the public Speculor SDK exactly like any other plugin.
 > and the plugins load fine without it — they simply report no devices. Install
 > it with `sudo apt install librtlsdr-dev` (Debian/Ubuntu), `sudo dnf install
 > rtl-sdr-devel` (Fedora) or `sudo pacman -S rtl-sdr` (Arch). The plugins look
-> for `librtlsdr.so.0`, then `librtlsdr.so`. Newer distributions, Ubuntu 24.04
-> among them, have `librtlsdr.so.2`, and only the development package adds the
-> second name. Windows ships `rtlsdr.dll` in the bundle's `vendor/` folder, so
-> nothing extra is needed there.
+> for `librtlsdr.so.0`, `librtlsdr.so.2`, the name in Ubuntu 24.04 and other
+> newer distributions, and `librtlsdr.so`. Plugins built before `.so.2` was in
+> that list find the library there only by the last name, which is in the
+> development package. Windows ships `rtlsdr.dll` in the bundle's `vendor/`
+> folder, so nothing extra is needed there.
 
 The ViBe/SuBSENSE CPU algorithms live under `common/bgs/` (derived from the
 [LITIV Framework](https://github.com/plstcharles/litiv), © 2015 Pierre-Luc

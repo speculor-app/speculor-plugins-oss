@@ -64,9 +64,12 @@ bool RtlSdrDevice::load_api(SpcLogContext* log)
 #ifdef _WIN32
     dll_handle_ = spc::sdr::lib_open("rtlsdr.dll");
 #else
-    dll_handle_ = spc::sdr::lib_open("librtlsdr.so.0");
-    if (!dll_handle_)
-        dll_handle_ = spc::sdr::lib_open("librtlsdr.so");
+    // .so.0 is rtl-sdr up to 0.6, .so.2 from 2.0; the plain name comes only
+    // with a distro's development package
+    for (const char* name : {"librtlsdr.so.0", "librtlsdr.so.2", "librtlsdr.so"}) {
+        dll_handle_ = spc::sdr::lib_open(name);
+        if (dll_handle_) break;
+    }
 #endif
     if (!dll_handle_) {
         // librtlsdr is dlopen'd, not linked, so it is invisible to the
@@ -79,8 +82,8 @@ bool RtlSdrDevice::load_api(SpcLogContext* log)
                           "plugin's vendor/ folder — re-extract the bundle "
                           "if it is missing.");
 #else
-        SPC_LOG_WARN(log, "RTL-SDR: librtlsdr not found (tried librtlsdr.so.0 "
-                          "and librtlsdr.so). Install it, then restart: "
+        SPC_LOG_WARN(log, "RTL-SDR: librtlsdr not found (tried librtlsdr.so.0, "
+                          "librtlsdr.so.2 and librtlsdr.so). Install it, then restart: "
                           "Debian/Ubuntu 'sudo apt install rtl-sdr', "
                           "Fedora 'sudo dnf install rtl-sdr', "
                           "Arch 'sudo pacman -S rtl-sdr'. RTL-SDR and "

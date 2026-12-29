@@ -352,7 +352,8 @@ Two further steps are usually needed:
   sudo rmmod dvb_usb_rtl28xxu      # for the current session
   ```
 
-The plugin looks for `librtlsdr.so.0` first, then `librtlsdr.so`. Newer
-distributions, Ubuntu 24.04 among them, have `librtlsdr.so.2`, and only the
-development package adds the second name.
+The plugin looks for `librtlsdr.so.0`, then `librtlsdr.so.2`, the name in Ubuntu
+24.04 and other newer distributions, then `librtlsdr.so`. A plugin built before
+`.so.2` was in that list finds the library there only by the last name, which is
+in the development package.
 
