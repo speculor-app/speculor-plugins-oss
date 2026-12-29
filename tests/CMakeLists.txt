@@ -166,6 +166,8 @@ endif()
 # fake_rtlsdr is linked into the test as rtlsdr.dll / librtlsdr.so.2, so the
 # plugin's load of librtlsdr by name finds it already loaded. The tests share a
 # folder of their own with it, away from the real rtlsdr.dll and the other tests.
+# An empty librtlsdr.so.0 there ends the search for that name, which the plugin
+# tries first, before a real one of the machine's.
 set(_rtl "")
 foreach(_p rtl_sdr nesdr)
     if(TARGET ${_p})
@@ -183,6 +185,8 @@ if(_rtl OR TARGET kraken_sdr)
         RUNTIME_OUTPUT_DIRECTORY ${_fake_dir}
         LIBRARY_OUTPUT_DIRECTORY ${_fake_dir}
     )
+    file(WRITE ${_fake_dir}/librtlsdr.so.0 "")
+    set(_fake_env ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:${_fake_dir}")
 endif()
 
 if(_rtl)
@@ -194,7 +198,7 @@ if(_rtl)
     set_target_properties(spc_sdr_stream PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
     foreach(_p ${_rtl})
         add_test(NAME stream.${_p} COMMAND spc_sdr_stream $<TARGET_FILE:${_p}>)
-        set_tests_properties(stream.${_p} PROPERTIES TIMEOUT 120)
+        set_tests_properties(stream.${_p} PROPERTIES TIMEOUT 120 ${_fake_env})
     endforeach()
     message(STATUS "[tests] stream registered for: ${_rtl}")
 endif()
@@ -208,7 +212,7 @@ if(TARGET kraken_sdr)
     target_link_libraries(spc_kraken_stream PRIVATE fake_rtlsdr)
     set_target_properties(spc_kraken_stream PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
     add_test(NAME stream.kraken_sdr COMMAND spc_kraken_stream $<TARGET_FILE:kraken_sdr>)
-    set_tests_properties(stream.kraken_sdr PROPERTIES TIMEOUT 120)
+    set_tests_properties(stream.kraken_sdr PROPERTIES TIMEOUT 120 ${_fake_env})
     spc_add_plugin_test(spc_kraken_revive
         SOURCES kraken_sdr_revive_runner.cpp
         PLUGINS kraken_sdr
@@ -216,7 +220,7 @@ if(TARGET kraken_sdr)
     target_link_libraries(spc_kraken_revive PRIVATE fake_rtlsdr)
     set_target_properties(spc_kraken_revive PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${_fake_dir})
     add_test(NAME revive.kraken_sdr COMMAND spc_kraken_revive $<TARGET_FILE:kraken_sdr>)
-    set_tests_properties(revive.kraken_sdr PROPERTIES TIMEOUT 120)
+    set_tests_properties(revive.kraken_sdr PROPERTIES TIMEOUT 120 ${_fake_env})
     message(STATUS "[tests] stream registered for: kraken_sdr")
 endif()
 
