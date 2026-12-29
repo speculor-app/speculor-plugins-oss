@@ -13,7 +13,6 @@
 #ifdef SPC_HAS_VULKAN
 #include <gpu/vulkan_context.h>
 #include <gpu/gpu_host.h>
-#include <gpu/gpu_failure_tracker.h>
 #include <gpu/copy_rows.h>
 #include "subsense_gpu_pipeline.h"
 #endif
@@ -54,7 +53,6 @@ struct SubsenseBgsState
     bool gpu_available;
     uint32_t gpu_frame_counter;
     bool gpu_model_warned = false;
-    spc::gpu::GpuFailureTracker gpu_failure{"SuBSENSE"};
 #endif
 };
 

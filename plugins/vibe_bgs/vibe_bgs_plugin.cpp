@@ -12,7 +12,6 @@
 #ifdef SPC_HAS_VULKAN
 #include <gpu/vulkan_context.h>
 #include <gpu/gpu_host.h>
-#include <gpu/gpu_failure_tracker.h>
 #include <gpu/copy_rows.h>
 #include "vibe_gpu_pipeline.h"
 #endif
@@ -54,7 +53,6 @@ struct VibeBgsState
     bool gpu_available;
     bool gpu_model_initialized;
     uint32_t gpu_frame_counter;
-    spc::gpu::GpuFailureTracker gpu_failure{"ViBe"};
 #endif
 };
 
