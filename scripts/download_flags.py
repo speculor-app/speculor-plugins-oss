@@ -3,7 +3,7 @@
 Download small country flag PNG images for the ADS-B display plugin.
 
 Downloads 20x15 flag images from flagcdn.com and saves them to
-plugins/renderers/spatial/adsb_display/data/flags/
+plugins/adsb_display/data/flags/
 
 Usage:
     python scripts/download_flags.py
@@ -42,7 +42,7 @@ def main():
     project_root = os.path.dirname(script_dir)
     flags_dir = os.path.join(
         project_root,
-        "plugins", "renderers", "spatial", "adsb_display", "data", "flags"
+        "plugins", "adsb_display", "data", "flags"
     )
 
     os.makedirs(flags_dir, exist_ok=True)

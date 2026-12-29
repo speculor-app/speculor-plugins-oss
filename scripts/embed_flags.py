@@ -2,7 +2,7 @@
 """
 Generate embedded_flags.h from the downloaded flag PNG files.
 
-Reads all PNGs from plugins/renderers/spatial/adsb_display/data/flags/
+Reads all PNGs from plugins/adsb_display/data/flags/
 and produces a C++ header with the raw bytes as constexpr arrays.
 
 Usage:
@@ -19,11 +19,11 @@ def main():
     project_root = os.path.dirname(script_dir)
     flags_dir = os.path.join(
         project_root,
-        "plugins", "renderers", "spatial", "adsb_display", "data", "flags"
+        "plugins", "adsb_display", "data", "flags"
     )
     out_path = os.path.join(
         project_root,
-        "plugins", "renderers", "spatial", "adsb_display", "embedded_flags.h"
+        "plugins", "adsb_display", "embedded_flags.h"
     )
 
     files = sorted(glob.glob(os.path.join(flags_dir, "*.png")))
