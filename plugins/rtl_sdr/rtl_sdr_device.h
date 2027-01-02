@@ -105,7 +105,7 @@ public:
     [[nodiscard]] static bool load_api(SpcLogContext* log = nullptr);
     [[nodiscard]] static bool is_api_loaded() { return api_.loaded; }
 
-    // lifecycle
+    // lifecycle; a receiver that does not open is the caller's to tell of
     bool open(uint32_t device_index);
     void close();
     [[nodiscard]] bool is_open() const { return dev_ != nullptr; }

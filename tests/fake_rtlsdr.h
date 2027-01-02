@@ -2,9 +2,10 @@
 // A stand-in librtlsdr for the RTL-SDR source tests. Linked into the test, it
 // is the library the plugin finds already loaded when it asks for librtlsdr by
 // name. It lists the receivers a test gives it, any number of them open at
-// once, and hands an open receiver's read the bytes a test delivers to it. A receiver reports a rate 3 Hz below the one
-// it was set to and a centre 7 Hz above, and its tuner's gain steps are the
-// R820T's; it cannot read the USB strings of a receiver that is open.
+// once, and hands an open receiver's read the bytes a test delivers to it. A
+// receiver reports a rate 3 Hz below the one it was set to and a centre 7 Hz
+// above, and its tuner's gain steps are the R820T's; it cannot read the USB
+// strings of a receiver that is open.
 
 #include <cstdint>
 
@@ -50,3 +51,15 @@ FAKE_RTLSDR_API int fake_rtlsdr_gain(uint32_t index);
 
 // How many times the receiver at `index` has been opened.
 FAKE_RTLSDR_API int fake_rtlsdr_opens(uint32_t index);
+
+// Whether it was the calling thread that opened it last.
+FAKE_RTLSDR_API bool fake_rtlsdr_opened_here(uint32_t index);
+
+// The GPIOs of the receiver at `index` that are switched on, a bit each. They
+// stay as they are when it is closed.
+FAKE_RTLSDR_API uint32_t fake_rtlsdr_gpios(uint32_t index);
+
+// Pulls the receiver at `index` out, which ends its read with an error, or
+// plugs it in again. One that is out keeps its index, without USB strings, and
+// does not open.
+FAKE_RTLSDR_API void fake_rtlsdr_plug(uint32_t index, bool in);

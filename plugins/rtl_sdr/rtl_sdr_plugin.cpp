@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -85,8 +86,11 @@ static struct RtlSdrRegistry {
 struct RtlSdrState {
     spc::HostServices host;
 
-    // device
+    // device; null while one that fell silent is looked for again
     std::unique_ptr<spc::rtlsdr::RtlSdrDevice> device;
+    std::mutex device_mutex;  // the interrupt reads `device` while a step replaces it
+    int64_t heard_ns = 0;     // when its last samples were read
+    std::string refused;      // why it did not open again, as last told
 
     // parameters — Device group
     int32_t device_idx = 0;
@@ -423,39 +427,30 @@ static int list_options(uint32_t param, const SpcValue*, int refresh,
 
 // ── streaming ───────────────────────────────────────────────────────
 
-static int start(SpcPluginInstance* inst)
+// Replaces the receiver, and closes the one there was.
+static void set_device(RtlSdrState* s, std::unique_ptr<spc::rtlsdr::RtlSdrDevice> device)
 {
-    auto* s = state(inst);
-    s->sample_count = 0;
-    s->sequence = 0;
-    s->lost_told = 0;
-    s->told = false;
+    std::lock_guard lock(s->device_mutex);
+    s->device.swap(device);
+}
 
-    if (s->device_idx == 0) {
-        SPC_LOG_INFO(&s->host.cached_log, "RTL-SDR: no device selected");
-        return 0;
-    }
-
-    if (!spc::rtlsdr::RtlSdrDevice::is_api_loaded()) {
-        SPC_LOG_ERROR(&s->host.cached_log, "rtlsdr library not available");
-        return -1;
-    }
+// Opens the receiver chosen, sets it up and starts its samples. Says why where
+// that failed.
+static std::string open_receiver(RtlSdrState* s)
+{
+    if (!spc::rtlsdr::RtlSdrDevice::is_api_loaded()) return "rtlsdr library not available";
 
     const auto found = spc::rtlsdr::RtlSdrDevice::enumerate();
     const uint32_t listed = s->device_idx < g_registry.count
                                 ? g_registry.device_indices[s->device_idx] : UINT32_MAX;
     const auto* chosen = spc::rtlsdr::RtlSdrDevice::find(s->device_id, listed, found);
-    if (!chosen) {
-        SPC_LOG_ERROR(&s->host.cached_log,
-                      "RTL-SDR: the saved device is not connected — rescan and select one");
-        return -1;
-    }
+    if (!chosen) return "the saved device is not connected — rescan and select one";
 
-    s->device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
-    if (!s->device->open(chosen->index)) {
-        s->device.reset();
-        return -1;
-    }
+    auto device = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
+    if (!device->open(chosen->index))
+        return "the device could not be opened — another program may be using it";
+    set_device(s, std::move(device));
+    s->lost_told = 0;
 
     // query the device's supported gain steps (used to snap the dB gain)
     s->gain_count = s->device->query_tuner_gains(s->gains, 64);
@@ -489,13 +484,33 @@ static int start(SpcPluginInstance* inst)
     apply_gain_config(s);
 
     if (!s->device->start_streaming()) {
-        s->device.reset();
-        return -1;
+        set_device(s, nullptr);
+        return "the device did not start streaming";
     }
 
-    s->streaming = true;
+    s->heard_ns = spc::clock::now_mono_ns(s->host);
     SPC_LOG_INFO(&s->host.cached_log, "RTL-SDR started (freq=%d Hz, rate=%u Hz, %s)",
                  s->center_freq, rate, s->device->is_v4() ? "V4" : "V3");
+    return {};
+}
+
+static int start(SpcPluginInstance* inst)
+{
+    auto* s = state(inst);
+    s->sample_count = 0;
+    s->sequence = 0;
+    s->told = false;
+
+    if (s->device_idx == 0) {
+        SPC_LOG_INFO(&s->host.cached_log, "RTL-SDR: no device selected");
+        return 0;
+    }
+    const std::string refused = open_receiver(s);
+    if (!refused.empty()) {
+        SPC_LOG_ERROR(&s->host.cached_log, "RTL-SDR: %s", refused.c_str());
+        return -1;
+    }
+    s->streaming = true;
     return 0;
 }
 
@@ -521,6 +536,7 @@ static int stop(SpcPluginInstance* inst)
 static void request_stop(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
+    std::lock_guard lock(s->device_mutex);
     if (s->device) s->device->request_stop_streaming();
 }
 
@@ -528,6 +544,7 @@ static void request_stop(SpcPluginInstance* inst)
 
 static constexpr uint32_t BATCH_SIZE = 4096;
 static constexpr int64_t TELL_LOST_EVERY_NS = 5'000'000'000;
+static constexpr int64_t SILENT_AFTER_NS = 5'000'000'000;
 
 // Says, at most every few seconds, how many samples a pipeline that fell
 // behind lost.
@@ -544,6 +561,16 @@ static void tell_lost(RtlSdrState* s)
     s->told = true;
 }
 
+// Opens a receiver that fell silent again, and tells once why it does not open.
+static bool reopened(RtlSdrState* s)
+{
+    std::string refused = open_receiver(s);
+    if (!refused.empty() && refused != s->refused)
+        SPC_LOG_ERROR(&s->host.cached_log, "RTL-SDR: %s", refused.c_str());
+    s->refused = std::move(refused);
+    return s->refused.empty();
+}
+
 static int process(SpcPluginInstance* inst, SpcStep* step)
 {
     SpcData* outputs = step->outputs;
@@ -551,18 +578,28 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     auto* s = state(inst);
     if (output_count < 1) return -1;
 
-    if (!s->device || !s->streaming) {
+    if (!s->streaming) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         return 0;
     }
+    // the host waits longer after each failure, up to 5 s
+    if (!s->device && !reopened(s)) return -1;
 
     tell_lost(s);
+    const int64_t now = spc::clock::now_mono_ns(s->host);
     spc::rtlsdr::RtlSdrDevice::Taken taken;
     uint32_t batch = s->device->read_iq(s->batch_buffer.data(), BATCH_SIZE, &taken);
     if (batch == 0) {
+        if (now - s->heard_ns >= SILENT_AFTER_NS) {
+            SPC_LOG_ERROR(&s->host.cached_log, "RTL-SDR: no samples for 5 s, as of a device that "
+                                               "was pulled out — it is opened again");
+            set_device(s, nullptr);
+            return -1;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return 0;
     }
+    s->heard_ns = now;
 
     SpcTable* out = s->host.table(0, batch);
     if (!out) return -1;
