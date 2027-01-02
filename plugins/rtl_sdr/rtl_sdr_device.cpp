@@ -10,7 +10,7 @@
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
-#include <excpt.h>  // EXCEPTION_EXECUTE_HANDLER for the bias-T teardown guard
+#include <excpt.h>  // EXCEPTION_EXECUTE_HANDLER
 #else
 #include <unistd.h>
 #include <fcntl.h>
@@ -45,6 +45,23 @@ struct StderrSuppressor {
 #endif
     }
 };
+
+// A call into librtlsdr that fails where it crashes: the host contains a crash
+// on its own threads only, and abandons what it called then.
+template <class Call>
+int contained([[maybe_unused]] SpcLogContext* log, [[maybe_unused]] const char* name, Call call)
+{
+#ifdef _WIN32
+    __try {
+        return call();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SPC_LOG_ERROR(log, "RTL-SDR: %s crashed (0x%08lx)", name, GetExceptionCode());
+        return -1;
+    }
+#else
+    return call();
+#endif
+}
 } // anonymous namespace
 
 namespace spc::rtlsdr {
@@ -203,9 +220,11 @@ bool RtlSdrDevice::open(uint32_t device_index)
     api_.GetDeviceUsbStrings(device_index, manufacturer, product, serial);
 
     int open_rc;
-    { StderrSuppressor quiet; open_rc = api_.Open(&dev_, device_index); }
+    {
+        StderrSuppressor quiet;
+        open_rc = contained(log_, "rtlsdr_open", [&] { return api_.Open(&dev_, device_index); });
+    }
     if (open_rc != 0) {
-        SPC_LOG_ERROR(log_, "Failed to open RTL-SDR device index %u", device_index);
         dev_ = nullptr;
         return false;
     }
@@ -224,20 +243,18 @@ bool RtlSdrDevice::open(uint32_t device_index)
 // *inside* the driver during teardown under rapid open/close cycling; left
 // unguarded (it used to run in the plugin's stop() before close()), that SEH
 // is caught by the host and abandons stop(), so Close() never runs and the
-// leaked open handle wedges the next rtlsdr_open(). Contain it here in a frame
-// with no unwind objects so close() always reaches Close(dev_).
+// leaked open handle wedges the next rtlsdr_open(). Contain it here so close()
+// always reaches Close(dev_).
 void RtlSdrDevice::disable_bias_tee_safe()
 {
-    if (!dev_ || !api_.SetBiasTee) return;
-#ifdef _WIN32
-    __try {
-        api_.SetBiasTee(dev_, 0);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        // GPIO write faulted mid-teardown — swallow so Close() still runs
-    }
-#else
-    api_.SetBiasTee(dev_, 0);
-#endif
+    if (!dev_) return;
+    contained(log_, "rtlsdr_set_bias_tee", [this] {
+        if (api_.SetBiasTee) api_.SetBiasTee(dev_, 0);
+        for (int gpio = 1; gpios_on_ >> gpio != 0; ++gpio)  // SetBiasTee's is 0
+            if ((gpios_on_ >> gpio & 1u) != 0) api_.SetBiasTeeGpio(dev_, gpio, 0);
+        return 0;
+    });
+    gpios_on_ = 0;
 }
 
 void RtlSdrDevice::close()
@@ -258,7 +275,7 @@ void RtlSdrDevice::close()
         return;
     }
     disable_bias_tee_safe();  // must not skip the Close() below on a fault
-    api_.Close(dev_);
+    contained(log_, "rtlsdr_close", [this] { return api_.Close(dev_); });
     SPC_LOG_INFO(log_, "RTL-SDR device closed");
     dev_ = nullptr;
     is_v4_ = false;
@@ -355,7 +372,10 @@ bool RtlSdrDevice::set_bias_tee(bool enabled)
 
 bool RtlSdrDevice::set_bias_tee_gpio(int gpio, bool enabled)
 {
-    return dev_ && api_.SetBiasTeeGpio && api_.SetBiasTeeGpio(dev_, gpio, enabled ? 1 : 0) == 0;
+    if (!dev_ || !api_.SetBiasTeeGpio) return false;
+    const uint32_t bit = 1u << gpio;
+    gpios_on_ = enabled ? gpios_on_ | bit : gpios_on_ & ~bit;
+    return api_.SetBiasTeeGpio(dev_, gpio, enabled ? 1 : 0) == 0;
 }
 
 bool RtlSdrDevice::set_freq_correction(int ppm)

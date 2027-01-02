@@ -80,6 +80,10 @@ At start the plugin looks for the chosen receiver again by its serial, so one
 moved to another USB port is still the one opened. Receivers that share a
 serial are told apart only by the port they were listed on.
 
+One that sends nothing for 5 s, as after it was pulled out, is closed and opened
+again the same way until it delivers. The node shows an error meanwhile, and
+goes on by itself once the receiver is back.
+
 The profile is resolved in three steps:
 
 1. **At scan**, from the USB manufacturer/product strings — all that is
@@ -185,7 +189,7 @@ Four tests, all hardware-free:
 |---|---|
 | `conformance.nesdr` | loadable, ABI-honest descriptor and parameters |
 | `nohardware.nesdr` | scan with nothing attached, repeated scans, start with no device, two-phase stop, restart |
-| `stream.nesdr` | streaming from a stand-in librtlsdr: the receiver opened, a block's levels, time, tuning, gain and sequence, what a node that falls behind loses |
+| `stream.nesdr` | streaming from a stand-in librtlsdr: the receiver opened, a block's levels, time, tuning, gain and sequence, what a node that falls behind loses, going on once a receiver that was pulled out is back |
 | `models.nesdr` | the capability table — 15 profiles × 6 gates |
 
 `models.nesdr` is the one that matters here, since the gating *is* the plugin.

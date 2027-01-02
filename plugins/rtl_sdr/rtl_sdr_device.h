@@ -105,7 +105,7 @@ public:
     [[nodiscard]] static bool load_api(SpcLogContext* log = nullptr);
     [[nodiscard]] static bool is_api_loaded() { return api_.loaded; }
 
-    // lifecycle
+    // lifecycle; a receiver that does not open is the caller's to tell of
     bool open(uint32_t device_index);
     void close();
     [[nodiscard]] bool is_open() const { return dev_ != nullptr; }
@@ -231,6 +231,7 @@ private:
     std::atomic<uint64_t> dropped_{0};
     std::thread read_thread_;
     bool is_v4_ = false;
+    uint32_t gpios_on_ = 0;  // the supplies set_bias_tee_gpio left on, a bit each
 
     static RtlSdrApi api_;
     static spc::sdr::LibHandle dll_handle_;

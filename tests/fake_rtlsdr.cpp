@@ -6,6 +6,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct rtlsdr_dev {
@@ -27,7 +28,10 @@ struct Receiver {
     int gain = 0;
     bool manual = false;
     bool agc = false;
+    uint32_t gpios = 0;
+    bool out = false;
     int opens = 0;
+    std::thread::id opened_by;
     bool reading = false;
     bool cancelled = false;
     const unsigned char* pending = nullptr;
@@ -130,6 +134,27 @@ FAKE_RTLSDR_API int fake_rtlsdr_opens(uint32_t index)
     return index < receivers.size() ? receivers[index].opens : 0;
 }
 
+FAKE_RTLSDR_API bool fake_rtlsdr_opened_here(uint32_t index)
+{
+    std::lock_guard lock(mu);
+    return index < receivers.size() && receivers[index].opened_by == std::this_thread::get_id();
+}
+
+FAKE_RTLSDR_API uint32_t fake_rtlsdr_gpios(uint32_t index)
+{
+    std::lock_guard lock(mu);
+    return index < receivers.size() ? receivers[index].gpios : 0;
+}
+
+FAKE_RTLSDR_API void fake_rtlsdr_plug(uint32_t index, bool in)
+{
+    std::lock_guard lock(mu);
+    Receiver& r = receivers[index];
+    r.out = !in;
+    if (in) r.open = false;  // whoever had it open keeps what is left of the old one
+    changed.notify_all();
+}
+
 FAKE_RTLSDR_API uint32_t rtlsdr_get_device_count()
 {
     std::lock_guard lock(mu);
@@ -145,7 +170,7 @@ FAKE_RTLSDR_API int rtlsdr_get_device_usb_strings(uint32_t index, char* manufact
                                                   char* product, char* serial)
 {
     std::lock_guard lock(mu);
-    if (index >= receivers.size() || receivers[index].open) return -1;
+    if (index >= receivers.size() || receivers[index].open || receivers[index].out) return -1;
     copy(manufacturer, "RTLSDRBlog");
     copy(product, receivers[index].product);
     copy(serial, receivers[index].serial);
@@ -155,13 +180,14 @@ FAKE_RTLSDR_API int rtlsdr_get_device_usb_strings(uint32_t index, char* manufact
 FAKE_RTLSDR_API int rtlsdr_open(rtlsdr_dev** dev, uint32_t index)
 {
     std::lock_guard lock(mu);
-    if (index >= receivers.size() || receivers[index].open) return -1;
+    if (index >= receivers.size() || receivers[index].open || receivers[index].out) return -1;
     Receiver& r = receivers[index];
     r.open = true;
     r.gain = 0;
     r.manual = false;
     r.agc = false;
     ++r.opens;
+    r.opened_by = std::this_thread::get_id();
     last_opened = static_cast<int>(index);
     *dev = &handles[index];
     return 0;
@@ -229,6 +255,19 @@ FAKE_RTLSDR_API int rtlsdr_set_agc_mode(rtlsdr_dev* dev, int on)
     return 0;
 }
 
+FAKE_RTLSDR_API int rtlsdr_set_bias_tee_gpio(rtlsdr_dev* dev, int gpio, int on)
+{
+    std::lock_guard lock(mu);
+    const uint32_t bit = 1u << gpio;
+    of(dev).gpios = on ? of(dev).gpios | bit : of(dev).gpios & ~bit;
+    return 0;
+}
+
+FAKE_RTLSDR_API int rtlsdr_set_bias_tee(rtlsdr_dev* dev, int on)
+{
+    return rtlsdr_set_bias_tee_gpio(dev, 0, on);
+}
+
 FAKE_RTLSDR_API int rtlsdr_set_tuner_bandwidth(rtlsdr_dev*, uint32_t)
 {
     return 0;
@@ -261,8 +300,8 @@ FAKE_RTLSDR_API int rtlsdr_read_async(rtlsdr_dev* dev, ReadCallback cb, void* ct
     r.cancelled = false;
     changed.notify_all();
     for (;;) {
-        changed.wait(lock, [&] { return r.pending || r.cancelled; });
-        if (r.cancelled) break;
+        changed.wait(lock, [&] { return r.pending || r.cancelled || r.out; });
+        if (r.cancelled || r.out) break;
         const unsigned char* bytes = r.pending;
         const uint32_t n = r.pending_len;
         // the callback may cancel, as librtlsdr allows from inside it
@@ -274,7 +313,7 @@ FAKE_RTLSDR_API int rtlsdr_read_async(rtlsdr_dev* dev, ReadCallback cb, void* ct
     }
     r.reading = false;
     changed.notify_all();
-    return 0;
+    return r.cancelled ? 0 : -1;
 }
 
 FAKE_RTLSDR_API int rtlsdr_cancel_async(rtlsdr_dev* dev)

@@ -1,7 +1,8 @@
 // The RTL-SDR sources streaming from a stand-in librtlsdr (fake_rtlsdr.h): the
-// receiver they open, what a block of samples holds and says of itself, and
-// what a node that falls behind loses. Both find the receiver again by its id;
-// knowing a V4 is rtl_sdr's, as nesdr goes by its model.
+// receiver they open, what a block of samples holds and says of itself, what a
+// node that falls behind loses, and a receiver that is pulled out and plugged in
+// again. Both find the receiver again by its id; knowing a V4 is rtl_sdr's, as
+// nesdr goes by its model.
 
 #include "fake_rtlsdr.h"
 
@@ -9,6 +10,7 @@
 #include <testing/fake_host.h>
 #include <testing/plugin_under_test.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -105,11 +107,12 @@ bool next_block(PluginUnderTest& p, Block& b)
     return true;
 }
 
-bool logged(const FakeHost& host, const char* text)
+int times_logged(const FakeHost& host, const char* text)
 {
-    for (const auto& line : host.log_lines())
-        if (line.find(text) != std::string::npos) return true;
-    return false;
+    const auto& lines = host.log_lines();
+    return static_cast<int>(std::count_if(lines.begin(), lines.end(), [&](const auto& line) {
+        return line.find(text) != std::string::npos;
+    }));
 }
 
 void the_receiver_chosen(PluginUnderTest& plugin)
@@ -219,12 +222,56 @@ void the_samples(PluginUnderTest& plugin)
     check(next_block(plugin, b) && b.iq[0] == level(let_go),
           "a node that falls behind loses the oldest deliveries");
     const auto lost = std::to_string(uint64_t{kDelivery} * let_go) + " samples were lost";
-    check(logged(host, lost.c_str()), "and is told how many samples it lost");
+    check(times_logged(host, lost.c_str()) == 1, "and is told how many samples it lost");
 
     const auto asked = std::chrono::steady_clock::now();
     plugin.destroy();
     check(std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(1500),
           "stops within a second while the receiver delivers nothing");
+}
+
+// A receiver that ends its samples, and one that falls silent without a word.
+void a_receiver_that_comes_back(PluginUnderTest& plugin)
+{
+    constexpr int64_t kSecond = 1'000'000'000;
+    const FakeReceiver two[] = {{"RTL2838UHIDIR", "00000001"}, {"RTL2838UHIDIR", "00000002"}};
+
+    FakeHost host;
+    host.serve_tables(plugin.descriptor());
+    fake_rtlsdr_set_receivers(two, 2);
+    check(make_node(plugin, host, 2, 100'000'000) && plugin.start() == 0,
+          "the second of two receivers runs");
+    const auto step = [&] {
+        SpcData out[1]{};
+        return plugin.process(nullptr, 0, out, 1);
+    };
+    Block b;
+    check(deliver(filled(kBlock, 200)) && next_block(plugin, b) && b.sequence == 1,
+          "and sends its samples");
+
+    fake_rtlsdr_plug(1, false);
+    host.advance_ns(4 * kSecond);
+    check(step() == 0, "pulled out, it has nothing to send");
+    host.advance_ns(kSecond);
+    bool failed = step() != 0;
+    for (int i = 0; i < 5; ++i) failed &= step() != 0;
+    check(failed, "and after 5 s the node fails, which has the host wait before the next step");
+    check(times_logged(host, "no samples for 5 s") == 1 && times_logged(host, "not connected") == 1,
+          "saying once why");
+    check(fake_rtlsdr_opens(0) == 0, "it takes no other receiver");
+    check(set_int(plugin, SPC_SDR_CENTER_FREQ, 101'000'000), "retuned meanwhile to 101 MHz");
+
+    fake_rtlsdr_plug(1, true);
+    check(step() == 0 && fake_rtlsdr_opens(1) == 2, "plugged in again, it is opened");
+    check(fake_rtlsdr_gain(1) == 297, "set to the gain there was");
+    check(deliver(filled(kBlock, 200)) && next_block(plugin, b), "and sends its samples");
+    check(b.center == 101'000'007 && b.rate == kReportedRate && b.sequence == 2,
+          "at the rate and centre set, its sequence going on");
+
+    host.advance_ns(5 * kSecond);
+    check(step() != 0 && step() == 0 && fake_rtlsdr_opens(1) == 3,
+          "a receiver that falls silent is closed and opened again");
+    plugin.destroy();
 }
 
 }  // namespace
@@ -249,6 +296,7 @@ int main(int argc, char** argv)
     the_receiver_chosen(plugin);
     if (rtl_sdr) a_v4(plugin);
     the_samples(plugin);
+    a_receiver_that_comes_back(plugin);
 
     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
