@@ -50,7 +50,7 @@ uses one universal gain).
 | `center_freq` | int, Hz | 100 MHz | 24 MHz – 1.766 GHz. FM-band default suits PR illuminators. |
 | `sample_rate` | int, Hz | 2 400 000 | 2.4 MSPS is the Kraken recommended max. |
 | `bandwidth` | int, Hz | 0 (auto) | IF bandwidth; 0 = matched to sample rate. |
-| `agc_enabled` | bool | false | Leave off for coherent capture (manual gain). |
+| `agc_enabled` | bool | false | Leave off for coherent capture (manual gain). While the noise source is on, this and `mgc_gain` wait for it to turn off. |
 | `mgc_gain` | float, dB | 30 | Universal manual gain, snapped to the nearest hardware step (active when AGC is off). |
 | `cal_gain_db` | float, dB | −1 (auto) | Gain applied to all five tuners **while the noise source is on**, restored when it turns off. The burst replaces the antennas, so the operating gain — set for weak off-air signals — rails the 8-bit ADC (measured 34.8 % clipped samples) and degrades the calibrator's phase estimate. −1 = automatic per-band value from heimdall's calibration gain table (8.7 dB at 100 MHz … 49.6 dB at 700 MHz+). |
 | `freq_correction` | int, PPM | 0 | Correction for the shared TCXO. |
@@ -100,8 +100,7 @@ bias tees as GPIO m+1, all on the control device), and the noise-source path is
 hardware-verified — the calibrator locks through it. The per-port bias-tee routing
 remains PREVIEW: confirm each `bias_tee_chN` energizes the right SMA port.
 
-Bias tees are re-applied from parameters at every **Start** (not explicitly cleared at
-Stop; Stop clears each dongle's own GPIO 0 as part of the guarded teardown).
+Stop switches them all off, and every **Start** applies the parameters again.
 
 ## Coherent capture notes / limits
 
@@ -129,21 +128,20 @@ Stop; Stop clears each dongle's own GPIO 0 as part of the guarded teardown).
   A channel rejoins only when its rate is back, with the dead period's stale backlog
   flushed so the alignment offset stays within the calibrator's delay search; the log
   says alignment is broken until the next recalibration.
-- **And it is revived in the background**, escalating with a 30 s backoff between
-  attempts — no physical access needed, which matters for a remotely operated mast:
-  1. **stream restart** — cancel and restart its async read (clears wedged transfers);
-  2. **device reopen** — close and reopen the dongle (re-detected by serial, full
-     RTL2832U/tuner re-init and reconfiguration; ch0 also gets its noise-source and
-     bias-tee GPIO state restored). This is the closest software gets to a per-channel
-     power-cycle: the five dongles share one rail behind the internal hub, with no
-     per-port power switching for a host to command.
-  3. If the reopen fails the dongle is off the bus; the log names the remaining remote
-     option — a driver-level disable/enable (`pnputil`, instance
-     `USB\VID_0BDA&PID_2838\<serial>`) — before a physical power-cycle.
+- **And it is opened again in the background**, at once and then every 30 s until it
+  delivers — no physical access needed, which matters for a remotely operated mast.
+  The dongle is closed and opened anew (found by its serial, full RTL2832U/tuner re-init
+  and reconfiguration; ch0 also gets its noise-source and bias-tee GPIO state restored),
+  while the other channels keep streaming. This is the closest software gets to a
+  per-channel power-cycle: the five dongles share one rail behind the internal hub, with
+  no per-port power switching for a host to command. If that fails, the log names the
+  remaining remote option — a driver-level disable/enable (`pnputil`, instance
+  `USB\VID_0BDA&PID_2838\<serial>`) — before a physical power-cycle; the node picks the
+  dongle up by itself once it is back.
 
   A revived stream begins at a new startup skew, which the calibrator's next pass
-  re-measures. If *no* channel is delivering, that is a device/hub/power-level failure
-  and the log says so instead of restart-thrashing all five.
+  re-measures. If *no* channel is delivering, that is a device/hub/power-level failure:
+  the log says so, and all five are opened again the same way.
 - **Calibration gain flips don't stall the stream.** Entering/leaving the calibration
   gain around a noise burst touches all five tuners *concurrently* (one USB round, not
   five serial ones), and a re-sent `noise_source` command that doesn't change state is

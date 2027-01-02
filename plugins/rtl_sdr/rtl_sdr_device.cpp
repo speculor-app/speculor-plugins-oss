@@ -250,8 +250,11 @@ void RtlSdrDevice::disable_bias_tee_safe()
     if (!dev_) return;
     contained(log_, "rtlsdr_set_bias_tee", [this] {
         if (api_.SetBiasTee) api_.SetBiasTee(dev_, 0);
+        for (int gpio = 1; gpios_on_ >> gpio != 0; ++gpio)  // SetBiasTee's is 0
+            if ((gpios_on_ >> gpio & 1u) != 0) api_.SetBiasTeeGpio(dev_, gpio, 0);
         return 0;
     });
+    gpios_on_ = 0;
 }
 
 void RtlSdrDevice::close()
@@ -369,7 +372,10 @@ bool RtlSdrDevice::set_bias_tee(bool enabled)
 
 bool RtlSdrDevice::set_bias_tee_gpio(int gpio, bool enabled)
 {
-    return dev_ && api_.SetBiasTeeGpio && api_.SetBiasTeeGpio(dev_, gpio, enabled ? 1 : 0) == 0;
+    if (!dev_ || !api_.SetBiasTeeGpio) return false;
+    const uint32_t bit = 1u << gpio;
+    gpios_on_ = enabled ? gpios_on_ | bit : gpios_on_ & ~bit;
+    return api_.SetBiasTeeGpio(dev_, gpio, enabled ? 1 : 0) == 0;
 }
 
 bool RtlSdrDevice::set_freq_correction(int ppm)

@@ -1,6 +1,7 @@
 #include "rtl_sdr_device.h"
 #include <speculor/sdr_source_helpers.h>
 #include <speculor/sdr_params.h>
+#include <spc_clock.h>
 
 #include <algorithm>
 #include <atomic>
@@ -8,8 +9,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // KrakenSDR (KrakenRF) — a 5-channel coherent RTL-SDR array (5x R820T2 +
@@ -30,6 +35,11 @@ static constexpr int NUM_CH = 5;
 // serial 1000 is the control/reference dongle (owns the noise-source + bias-tee
 // GPIO); serials 1001-1004 are the other four channels.
 static constexpr int KRAKEN_SERIAL_BASE = 1000;
+
+static constexpr int64_t SECOND_NS = 1'000'000'000;
+// how long after one try a silent receiver is opened again
+static constexpr int64_t REOPEN_EVERY_NS = 30 * SECOND_NS;
+static constexpr int64_t NEVER = std::numeric_limits<int64_t>::min() / 2;
 
 // ── device detection ────────────────────────────────────────────────
 
@@ -87,25 +97,23 @@ static bool find_channel(int k, uint32_t* out_hw_index)
     return false;
 }
 
-// ── device registry (populated at scan) ─────────────────────────────
-
-static struct KrakenRegistry {
-    bool present = false;
-
-    // gain table queried from channel 0 after open (all five are R820T2, so one
-    // table applies to all); used to snap the requested dB gain to a hw step.
+// gain table queried from channel 0 after open (all five are R820T2, so one
+// table applies to all); used to snap the requested dB gain to a hw step.
+static struct KrakenGains {
     int gains[64] = {};
     int gain_count = 0;
-
-    bool initialized = false;
 } g_registry;
 
 // ── state ───────────────────────────────────────────────────────────
 
+using Device = std::unique_ptr<spc::rtlsdr::RtlSdrDevice>;
+
 struct KrakenSdrState {
     spc::HostServices host;
 
-    std::unique_ptr<spc::rtlsdr::RtlSdrDevice> devices[NUM_CH];
+    // null while its receiver is opened again, and after that failed
+    Device devices[NUM_CH];
+    std::mutex devices_mutex;  // the interrupt reads devices[] while a step replaces one
 
     // parameters — shared across all five tuners unless noted
     int32_t center_freq = 100000000;  // 100 MHz (FM band — a common PR illuminator)
@@ -136,7 +144,7 @@ struct KrakenSdrState {
     // would read as a huge bogus delta.
     uint64_t drop_seen[NUM_CH] = {};
     uint64_t drop_pending[NUM_CH] = {};
-    std::chrono::steady_clock::time_point last_drop_log{};
+    int64_t last_drop_log = NEVER;
 
     // Sick-channel watchdog. One failing dongle paces the lockstep gate for
     // the whole array — and this rig may be operated remotely, where
@@ -149,12 +157,13 @@ struct KrakenSdrState {
     uint64_t inflow_accum[NUM_CH] = {};
     bool read_last[NUM_CH] = {};
     bool stalled_ch[NUM_CH] = {};
-    std::chrono::steady_clock::time_point health_window_start{};
-    std::chrono::steady_clock::time_point last_restart[NUM_CH];
-    std::chrono::steady_clock::time_point all_dead_log{};
-    // escalation ladder per channel: 0 = try a stream restart next, 1 = the
-    // restart did not hold, try a full device reopen next
-    int revive_level[NUM_CH] = {};
+    int64_t health_window_start = 0;
+    // A silent receiver is closed and opened again off the step, as that can
+    // take longer than the other channels' rings last.
+    std::future<Device> reopening[NUM_CH];
+    int64_t last_reopen[NUM_CH] = {};
+    bool reopen_told[NUM_CH] = {};
+    bool all_dead_told = false;
     // a dead channel is taken out of the lockstep gate and its port emits
     // zeros, so the healthy channels keep the array running while it revives
     bool zero_fill[NUM_CH] = {};
@@ -168,7 +177,7 @@ struct KrakenSdrState {
     bool cal_gain_active = false;
     uint64_t rail_hits[NUM_CH] = {};
     uint64_t rail_seen[NUM_CH] = {};
-    std::chrono::steady_clock::time_point rail_window_start{};
+    int64_t rail_window_start = NEVER;
 };
 
 SPC_PLUGIN_CAST(KrakenSdrState)
@@ -178,23 +187,6 @@ SPC_PLUGIN_HOST_SERVICES(KrakenSdrState, host)
 
 static spc::DescriptorStorage g_desc;
 static bool g_desc_initialized = false;
-
-static void scan_devices(SpcHost* svc)
-{
-    SpcLogContext log{};
-    if (svc && svc->log) log = spc::log_context(svc);
-
-    SPC_LOG_INFO(&log, "KrakenSDR: scanning for device...");
-    uint32_t idx[NUM_CH];
-    g_registry.present = detect_kraken(false, idx, &log);
-    g_registry.initialized = true;
-
-    if (g_registry.present)
-        SPC_LOG_INFO(&log, "KrakenSDR: detected (channels 0-4 = serials 1000-1004)");
-    else
-        SPC_LOG_WARN(&log, "KrakenSDR: not detected "
-                           "(need 5 RTL-SDR dongles with serials 1000-1004)");
-}
 
 static const SpcNodeInfo* info()
 {
@@ -274,7 +266,6 @@ static const SpcNodeInfo* info()
                             "(reflashed units; reference channel not guaranteed)")
             .build_into(g_desc);
 
-        scan_devices(nullptr);
         g_desc_initialized = true;
     }
 
@@ -292,10 +283,12 @@ static SpcPluginInstance* create_instance()
 
 static void close_all(KrakenSdrState* s)
 {
-    // RtlSdrDevice::close() disables the dongle's bias-tee (SEH-guarded) then
+    // RtlSdrDevice::close() disables the dongle's bias-tees (SEH-guarded) then
     // cancels + joins the read thread before releasing the handle.
-    for (int k = 0; k < NUM_CH; ++k)
+    for (int k = 0; k < NUM_CH; ++k) {
+        if (s->reopening[k].valid()) s->reopening[k].get();
         s->devices[k].reset();
+    }
 }
 
 static void destroy_instance(SpcPluginInstance* inst)
@@ -435,6 +428,13 @@ static void leave_cal_gain(KrakenSdrState* s)
                  s->agc_enabled ? "AGC" : "manual");
 }
 
+// Measures the channels' delivery rates from now on.
+static void measure_afresh(KrakenSdrState* s)
+{
+    s->health_window_start = spc::clock::now_mono_ns(s->host);
+    std::fill(std::begin(s->inflow_accum), std::end(s->inflow_accum), uint64_t{0});
+}
+
 static int set_parameter(SpcPluginInstance* inst, const char* name,
                          const SpcParameterDesc* value)
 {
@@ -445,6 +445,7 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
     if (spc::try_set_int(name, value, SPC_SDR_CENTER_FREQ, s->center_freq)) {
         if (live) for (int k = 0; k < NUM_CH; ++k)
             if (s->devices[k]) s->devices[k]->set_center_freq(static_cast<uint32_t>(s->center_freq));
+        if (s->cal_gain_active && s->cal_gain_db < 0.0f) enter_cal_gain(s);  // by the band
         return 0;
     }
     if (spc::try_set_int(name, value, SPC_SDR_SAMPLE_RATE, s->sample_rate)) {
@@ -456,6 +457,7 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
             // metadata and recalibrates.
             for (int k = 0; k < NUM_CH; ++k)
                 if (s->devices[k]) s->devices[k]->set_sample_rate(static_cast<uint32_t>(s->sample_rate));
+            measure_afresh(s);
             SPC_LOG_WARN(&s->host.cached_log,
                          "KrakenSDR: sample rate changed while streaming — channel alignment is "
                          "broken until the calibrator recalibrates");
@@ -475,8 +477,10 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
         }
         return 0;
     }
+    // The calibration gain stands while the noise source is on; the operating
+    // gain is taken up as it turns off.
     if (spc::try_set_bool(name, value, SPC_SDR_AGC_ENABLED, s->agc_enabled)) {
-        if (live) {
+        if (live && !s->cal_gain_active) {
             // Seed the gain codes with the manual gain before handing over to
             // auto — the auto branch never writes them (see start()).
             for (int k = 0; k < NUM_CH; ++k) if (s->devices[k]) {
@@ -502,7 +506,7 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
         return 0;
     }
     if (spc::try_set_float(name, value, SPC_SDR_GAIN, s->gain_db)) {
-        if (live && !s->agc_enabled) apply_gain_all(s);
+        if (live && !s->agc_enabled && !s->cal_gain_active) apply_gain_all(s);
         return 0;
     }
     if (spc::try_set_int(name, value, SPC_SDR_FREQ_CORRECTION, s->freq_correction)) {
@@ -523,7 +527,10 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
         }
         return 0;
     }
-    if (spc::try_set_float(name, value, "cal_gain_db", s->cal_gain_db)) return 0;
+    if (spc::try_set_float(name, value, "cal_gain_db", s->cal_gain_db)) {
+        if (s->cal_gain_active) enter_cal_gain(s);
+        return 0;
+    }
     for (int k = 0; k < NUM_CH; ++k) {
         char pname[16];
         std::snprintf(pname, sizeof(pname), "bias_tee_ch%d", k);
@@ -540,36 +547,66 @@ static int set_parameter(SpcPluginInstance* inst, const char* name,
 static void param_rules(const SpcValue* values, uint32_t* states)
 {
     spc::ParamRules r(info(), values, states);
-    // what the scan at load found: the same for every node, and it does not
-    // change while the process lives
-    const bool no_dev = !g_registry.present;
-    for (const char* name : {SPC_SDR_CENTER_FREQ, SPC_SDR_SAMPLE_RATE, SPC_SDR_BANDWIDTH,
-                             SPC_SDR_AGC_ENABLED, "cal_gain_db", SPC_SDR_FREQ_CORRECTION,
-                             "noise_source", "bias_tee_ch0", "bias_tee_ch1", "bias_tee_ch2",
-                             "bias_tee_ch3", "bias_tee_ch4"})
-        r.disable(name, no_dev);
-    r.disable(SPC_SDR_GAIN, no_dev || r.on(SPC_SDR_AGC_ENABLED));
+    r.disable(SPC_SDR_GAIN, r.on(SPC_SDR_AGC_ENABLED));
 }
 
 // ── streaming ───────────────────────────────────────────────────────
+
+// Sets channel k's receiver up as the parameters say, but for its gain.
+static void configure(KrakenSdrState* s, int k, spc::rtlsdr::RtlSdrDevice* d)
+{
+    const auto rate = static_cast<uint32_t>(s->sample_rate);
+    // A tuner that refuses a setting stays where it was, and a channel parked
+    // on the wrong frequency is indistinguishable from one whose antenna is
+    // dead: both are flat noise with a DC spike at centre.
+    if (!d->set_sample_rate(rate))
+        SPC_LOG_ERROR(&s->host.cached_log, "KrakenSDR: ch%d rejected sample rate %u Hz", k, rate);
+    // Before the frequency, not after: the setting takes effect at the next
+    // PLL programming, so disabling it once the tuner has already been tuned
+    // leaves the sigma-delta modulator running until something retunes.
+    //
+    // With the SDM on, each tuner's phase drifts slowly and independently —
+    // the array decorrelates itself over minutes, and any calibration goes
+    // stale behind it. Not every librtlsdr exports this.
+    if (!d->set_dithering(s->dithering != 0) && s->dithering == 0)
+        SPC_LOG_WARN(&s->host.cached_log, "KrakenSDR: ch%d cannot disable dithering — %s, "
+                     "so the tuner's sigma-delta modulator stays on and this channel's phase "
+                     "will drift. Raise recal_interval_s on the calibrator to chase it", k,
+                     d->is_v4() ? "the R828D tuner does not support the call"
+                                : "this librtlsdr has no rtlsdr_set_dithering");
+    if (!d->set_center_freq(static_cast<uint32_t>(s->center_freq)))
+        SPC_LOG_ERROR(&s->host.cached_log, "KrakenSDR: ch%d rejected center freq %d Hz — this "
+                      "channel is NOT tuned where the others are", k, s->center_freq);
+    d->set_bandwidth(static_cast<uint32_t>(s->bandwidth));   // 0 = auto; absent in some forks
+    if (!d->set_freq_correction(s->freq_correction) && s->freq_correction != 0)
+        SPC_LOG_WARN(&s->host.cached_log, "KrakenSDR: ch%d rejected %d ppm correction",
+                     k, s->freq_correction);
+}
+
+// Switches the supplies `control`, channel 0's receiver, has on its GPIOs: the
+// noise source on 0, channel k's bias tee on k + 1.
+static void switch_supplies(const KrakenSdrState* s, spc::rtlsdr::RtlSdrDevice* control)
+{
+    control->set_bias_tee_gpio(0, s->noise_source != 0);
+    for (int k = 0; k < NUM_CH; ++k)
+        control->set_bias_tee_gpio(k + 1, s->bias_tee[k] != 0);
+}
 
 static int start(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
     s->block_index = 0;
-    s->last_drop_log = {};
-    s->all_dead_log = {};
-    const auto now_t = std::chrono::steady_clock::now();
-    s->health_window_start = now_t;
+    s->last_drop_log = NEVER;
+    s->rail_window_start = NEVER;
+    s->all_dead_told = false;
     for (int k = 0; k < NUM_CH; ++k) {
         s->drop_seen[k] = 0;
         s->drop_pending[k] = 0;
         s->last_avail[k] = 0;
-        s->inflow_accum[k] = 0;
         s->read_last[k] = false;
         s->stalled_ch[k] = false;
-        s->last_restart[k] = {};
-        s->revive_level[k] = 0;
+        s->last_reopen[k] = NEVER;
+        s->reopen_told[k] = false;
         s->zero_fill[k] = false;
     }
 
@@ -605,31 +642,7 @@ static int start(SpcPluginInstance* inst)
     s->actual_sample_rate = static_cast<double>(rate);
     for (int k = 0; k < NUM_CH; ++k) {
         auto* d = s->devices[k].get();
-        // A tuner that refuses a setting stays where it was, and a channel parked
-        // on the wrong frequency is indistinguishable from one whose antenna is
-        // dead: both are flat noise with a DC spike at centre.
-        if (!d->set_sample_rate(rate))
-            SPC_LOG_ERROR(&s->host.cached_log, "KrakenSDR: ch%d rejected sample rate %u Hz", k, rate);
-        // Before the frequency, not after: the setting takes effect at the next
-        // PLL programming, so disabling it once the tuner has already been tuned
-        // leaves the sigma-delta modulator running until something retunes.
-        //
-        // With the SDM on, each tuner's phase drifts slowly and independently —
-        // the array decorrelates itself over minutes, and any calibration goes
-        // stale behind it. Not every librtlsdr exports this.
-        if (!d->set_dithering(s->dithering != 0) && s->dithering == 0)
-            SPC_LOG_WARN(&s->host.cached_log, "KrakenSDR: ch%d cannot disable dithering — %s, "
-                         "so the tuner's sigma-delta modulator stays on and this channel's phase "
-                         "will drift. Raise recal_interval_s on the calibrator to chase it", k,
-                         d->is_v4() ? "the R828D tuner does not support the call"
-                                    : "this librtlsdr has no rtlsdr_set_dithering");
-        if (!d->set_center_freq(static_cast<uint32_t>(s->center_freq)))
-            SPC_LOG_ERROR(&s->host.cached_log, "KrakenSDR: ch%d rejected center freq %d Hz — this "
-                          "channel is NOT tuned where the others are", k, s->center_freq);
-        d->set_bandwidth(static_cast<uint32_t>(s->bandwidth));   // 0 = auto; absent in some forks
-        if (!d->set_freq_correction(s->freq_correction) && s->freq_correction != 0)
-            SPC_LOG_WARN(&s->host.cached_log, "KrakenSDR: ch%d rejected %d ppm correction",
-                         k, s->freq_correction);
+        configure(s, k, d);
         // Manual gain mode first in BOTH modes: the tuner's auto branch never
         // writes the LNA/mixer gain-code registers, and a cold start leaves
         // them at minimum — seeding them with the manual gain below makes an
@@ -667,12 +680,8 @@ static int start(SpcPluginInstance* inst)
             SPC_LOG_INFO(&s->host.cached_log, "KrakenSDR: ch%d tuned %u Hz @ %u Hz", k, f, r);
     }
 
-    // GPIO (noise source + per-channel bias tees) all live on the channel-0
-    // control dongle: GPIO 0 = noise source, GPIO 1..5 = bias tees
     if (s->noise_source) enter_cal_gain(s);   // saved-on source must not meet operating gain
-    s->devices[0]->set_bias_tee_gpio(0, s->noise_source != 0);
-    for (int k = 0; k < NUM_CH; ++k)
-        s->devices[0]->set_bias_tee_gpio(k + 1, s->bias_tee[k] != 0);
+    switch_supplies(s, s->devices[0].get());
 
     // start the five async reads back-to-back — as near-simultaneous as we can
     // get without a hardware barrier; the residual integer-sample offset is
@@ -688,7 +697,7 @@ static int start(SpcPluginInstance* inst)
     // The health window must start where the data starts: start() spends
     // seconds opening and tuning five dongles, and counting that dead time
     // against the first window's inflow reads a healthy array as all-stalled.
-    s->health_window_start = std::chrono::steady_clock::now();
+    measure_afresh(s);
 
     s->streaming = true;
     SPC_LOG_INFO(&s->host.cached_log,
@@ -713,48 +722,64 @@ static int stop(SpcPluginInstance* inst)
 static void request_stop(SpcPluginInstance* inst)
 {
     auto* s = state(inst);
+    std::lock_guard lock(s->devices_mutex);
     for (int k = 0; k < NUM_CH; ++k)
         if (s->devices[k]) s->devices[k]->request_stop_streaming();
 }
 
-// Full per-channel recovery: close and reopen the dongle. rtlsdr_open
-// re-initialises the RTL2832U baseband and the tuner re-locks on re-tune, so
-// this clears everything short of an actual power loss — the closest thing to
-// a per-channel power-cycle the hardware allows (the five dongles share one
-// rail behind the internal hub; there is no per-port power switching).
-// Found again by serial rather than trusting the old index: a device that fell
-// off the bus and back may have re-enumerated elsewhere. A reflashed unit, with
-// no serials to go by, keeps its index.
-static bool reopen_channel(KrakenSdrState* s, int k)
+// Closes channel k's receiver and opens it again; null where that failed.
+// rtlsdr_open re-initialises the RTL2832U baseband and the tuner re-locks on
+// re-tune, so this clears everything short of an actual power loss — the
+// closest thing to a per-channel power-cycle the hardware allows (the five
+// dongles share one rail behind the internal hub; there is no per-port power
+// switching). Found again by serial rather than trusting the old index: a
+// device that fell off the bus and back may have re-enumerated elsewhere. A
+// reflashed unit, with no serials to go by, keeps its index.
+static Device reopen(Device dead, int k, uint32_t index, bool relaxed, SpcLogContext* log,
+                     SpcHost* host)
 {
-    s->devices[k].reset();   // cancels + joins the read thread, releases the handle
+    dead.reset();   // cancels + joins the read thread, releases the handle
 
-    uint32_t idx = s->hw_index[k];
-    if (!find_channel(k, &idx) && !s->relax_serial_match) return false;
+    // opening a receiver silences stderr for the whole process meanwhile
+    static std::mutex one_at_a_time;
+    std::lock_guard lock(one_at_a_time);
+    if (!find_channel(k, &index) && !relaxed) return nullptr;
+    auto dev = std::make_unique<spc::rtlsdr::RtlSdrDevice>(log, host);
+    return dev->open(index) ? std::move(dev) : nullptr;
+}
 
-    auto dev = std::make_unique<spc::rtlsdr::RtlSdrDevice>(&s->host.cached_log, s->host.svc);
-    if (!dev->open(idx)) return false;
-    s->hw_index[k] = idx;
-
-    // same bring-up order as start(): rate, dithering before the tune, tune,
-    // bandwidth, ppm, then the gain
-    dev->set_sample_rate(static_cast<uint32_t>(s->sample_rate));
-    dev->set_dithering(s->dithering != 0);
-    dev->set_center_freq(static_cast<uint32_t>(s->center_freq));
-    dev->set_bandwidth(static_cast<uint32_t>(s->bandwidth));
-    dev->set_freq_correction(s->freq_correction);
-    set_array_gain(s, dev.get());
-    s->devices[k] = std::move(dev);
-
-    // channel 0 owns the noise-source and bias-tee GPIO — restore its state
-    if (k == 0) {
-        s->devices[0]->set_bias_tee_gpio(0, s->noise_source != 0);
-        for (int j = 0; j < NUM_CH; ++j)
-            s->devices[0]->set_bias_tee_gpio(j + 1, s->bias_tee[j] != 0);
+static void start_reopening(KrakenSdrState* s, int k)
+{
+    Device dead;
+    {
+        std::lock_guard lock(s->devices_mutex);
+        dead = std::move(s->devices[k]);
     }
+    s->reopening[k] = std::async(std::launch::async, reopen, std::move(dead), k, s->hw_index[k],
+                                 s->relax_serial_match != 0, &s->host.cached_log, s->host.svc);
+}
 
-    s->drop_seen[k] = 0;
-    return s->devices[k]->start_streaming();
+// Takes channel k's receiver back once that is done. Its port goes on carrying
+// zeros until the receiver has delivered at its rate.
+static void take_back(KrakenSdrState* s, int k)
+{
+    Device dev = s->reopening[k].get();
+    if (dev) {
+        configure(s, k, dev.get());
+        set_array_gain(s, dev.get());
+        if (k == 0) switch_supplies(s, dev.get());
+        if (dev->start_streaming()) {
+            std::lock_guard lock(s->devices_mutex);
+            s->devices[k] = std::move(dev);
+            return;
+        }
+    }
+    if (std::exchange(s->reopen_told[k], true)) return;
+    SPC_LOG_ERROR(&s->host.cached_log,
+                  "KrakenSDR: ch%d could not be opened again. It is tried again every %d s. "
+                  "Remote options: disable/enable it in Device Manager (pnputil, instance "
+                  "USB\\VID_0BDA&PID_2838\\%d), else power-cycle the unit",
+                  k, static_cast<int>(REOPEN_EVERY_NS / SECOND_NS), KRAKEN_SERIAL_BASE + k);
 }
 
 // ── process ─────────────────────────────────────────────────────────
@@ -776,13 +801,19 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
         return 0;
     }
 
-    const auto now_t = std::chrono::steady_clock::now();
+    const int64_t now = spc::clock::now_mono_ns(s->host);
+
+    for (int k = 0; k < NUM_CH; ++k)
+        if (s->reopening[k].valid() &&
+            s->reopening[k].wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            take_back(s, k);
 
     // A full ring drops samples, and each channel drops a different amount —
     // which silently breaks the fixed inter-channel alignment everything
     // coherent downstream depends on. Say so, per channel, so a single sick
     // dongle is named rather than hidden in an aggregate; the calibrator's
-    // next recalibration re-measures and re-aligns.
+    // next recalibration re-measures and re-aligns. Nobody reads the ring of a
+    // channel whose port carries zeros.
     bool any_drop = false;
     uint64_t tick_drop[NUM_CH] = {};
     for (int k = 0; k < NUM_CH; ++k) {
@@ -791,13 +822,13 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
         if (cur < s->drop_seen[k]) s->drop_seen[k] = 0;   // stream was restarted
         if (cur > s->drop_seen[k]) {
             tick_drop[k] = cur - s->drop_seen[k];
-            s->drop_pending[k] += tick_drop[k];
+            if (!s->zero_fill[k]) s->drop_pending[k] += tick_drop[k];
             s->drop_seen[k] = cur;
         }
         if (s->drop_pending[k] != 0) any_drop = true;
     }
-    if (any_drop && now_t - s->last_drop_log > std::chrono::seconds(5)) {
-        s->last_drop_log = now_t;
+    if (any_drop && now - s->last_drop_log > 5 * SECOND_NS) {
+        s->last_drop_log = now;
         SPC_LOG_ERROR(&s->host.cached_log,
                       "KrakenSDR: ring overflow — dropped ch0 %llu, ch1 %llu, ch2 %llu, ch3 %llu, "
                       "ch4 %llu samples since the last report (consumer stalled, or a dead channel "
@@ -830,15 +861,12 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     // rate actually delivered. A dying dongle usually trickles rather than
     // stops, and a trickle would pace the lockstep gate — and the whole
     // array — at its crawl.
-    const auto window = now_t - s->health_window_start;
-    if (window >= std::chrono::seconds(5)) {
-        const double secs = std::chrono::duration<double>(window).count();
+    const int64_t window = now - s->health_window_start;
+    if (window >= 5 * SECOND_NS) {
+        const double secs = static_cast<double>(window) / SECOND_NS;
         const auto needed = static_cast<uint64_t>(s->actual_sample_rate * secs * 0.5);
-        for (int k = 0; k < NUM_CH; ++k) {
-            s->stalled_ch[k] = s->devices[k] && s->inflow_accum[k] < needed;
-            s->inflow_accum[k] = 0;
-        }
-        s->health_window_start = now_t;
+        for (int k = 0; k < NUM_CH; ++k) s->stalled_ch[k] = s->inflow_accum[k] < needed;
+        measure_afresh(s);
     }
     int stalled_count = 0;
     for (int k = 0; k < NUM_CH; ++k)
@@ -851,12 +879,12 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     // draining this buys also keeps the eventual rejoin offset within the
     // calibrator's delay search, where a blocked array's ~1 s backlog is not.
     for (int k = 0; k < NUM_CH; ++k) {
-        if (!s->devices[k]) continue;
-        if (!s->zero_fill[k] && s->stalled_ch[k] && stalled_count < NUM_CH) {
+        if (!s->zero_fill[k] && s->stalled_ch[k]) {
             s->zero_fill[k] = true;
+            if (stalled_count == NUM_CH) continue;  // told of as one below
             SPC_LOG_ERROR(&s->host.cached_log,
                           "KrakenSDR: ch%d is delivering below half rate — zero-filling its port "
-                          "so the array keeps running (%s). Revive attempts continue in the "
+                          "so the array keeps running (%s). Its receiver is opened again in the "
                           "background",
                           k,
                           k == 0 ? "ch0 is the REFERENCE, so detection is blind until it recovers"
@@ -877,59 +905,27 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
                 }
             }
             s->zero_fill[k] = false;
-            s->revive_level[k] = 0;
+            s->reopen_told[k] = false;
             SPC_LOG_WARN(&s->host.cached_log,
                          "KrakenSDR: ch%d rejoined the array — channel alignment is broken until "
                          "the calibrator recalibrates", k);
         }
     }
 
-    // Revive ladder for stalled channels — independent of the gate, so it
-    // keeps working while their ports are zero-filled.
-    if (stalled_count == NUM_CH) {
-        if (now_t - s->all_dead_log > std::chrono::seconds(30)) {
-            s->all_dead_log = now_t;
-            SPC_LOG_ERROR(&s->host.cached_log,
-                          "KrakenSDR: no channel is delivering samples — a device, hub or "
-                          "power failure below the per-channel level. Restart the pipeline; "
-                          "if that does not recover it, the unit needs a power-cycle");
-        }
-    } else {
-        for (int k = 0; k < NUM_CH; ++k) {
-            if (!s->devices[k] || !s->stalled_ch[k]) continue;
-            if (now_t - s->last_restart[k] < std::chrono::seconds(30)) continue;
-            s->last_restart[k] = now_t;
-            if (s->revive_level[k] == 0) {
-                s->revive_level[k] = 1;
-                SPC_LOG_ERROR(&s->host.cached_log,
-                              "KrakenSDR: ch%d is delivering below half rate while other channels "
-                              "flow — restarting its stream. Channel alignment is broken until "
-                              "the calibrator recalibrates",
-                              k);
-                s->devices[k]->stop_streaming();
-                if (!s->devices[k]->start_streaming())
-                    SPC_LOG_ERROR(&s->host.cached_log,
-                                  "KrakenSDR: ch%d stream restart failed — escalating to a device "
-                                  "reopen at the next attempt", k);
-                s->drop_seen[k] = 0;
-            } else {
-                SPC_LOG_ERROR(&s->host.cached_log,
-                              "KrakenSDR: ch%d did not recover from a stream restart — reopening "
-                              "the device (full tuner re-init, the closest software gets to a "
-                              "per-channel power-cycle)",
-                              k);
-                if (!reopen_channel(s, k))
-                    SPC_LOG_ERROR(&s->host.cached_log,
-                                  "KrakenSDR: ch%d reopen failed — the dongle is off the bus. "
-                                  "Remote options: disable/enable it in Device Manager (pnputil, "
-                                  "instance USB\\VID_0BDA&PID_2838\\%d), else power-cycle the unit",
-                                  k, KRAKEN_SERIAL_BASE + k);
-            }
-            // grace for the new stream: clear the verdict and let the next
-            // full window re-measure it
-            s->stalled_ch[k] = false;
-            s->inflow_accum[k] = 0;
-        }
+    const bool all_dead = stalled_count == NUM_CH;
+    if (all_dead && !s->all_dead_told)
+        SPC_LOG_ERROR(&s->host.cached_log,
+                      "KrakenSDR: no channel is delivering samples — a device, hub or power "
+                      "failure below the per-channel level. Each receiver is opened again every "
+                      "%d s until it delivers; if none comes back, the unit needs a power-cycle",
+                      static_cast<int>(REOPEN_EVERY_NS / SECOND_NS));
+    s->all_dead_told = all_dead;
+
+    for (int k = 0; k < NUM_CH; ++k) {
+        if (!s->stalled_ch[k] || s->reopening[k].valid()) continue;
+        if (now - s->last_reopen[k] < REOPEN_EVERY_NS) continue;
+        s->last_reopen[k] = now;
+        start_reopening(s, k);
     }
 
     // Lockstep gate over the healthy channels: emit only when every one of
@@ -1010,10 +1006,9 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
     // direct signal is spending the CPI in the rails and the map floor is
     // intermod, not thermal noise.
     {
-        const auto nowt = std::chrono::steady_clock::now();
-        if (s->rail_window_start.time_since_epoch().count() == 0) {
-            s->rail_window_start = nowt;
-        } else if (nowt - s->rail_window_start >= std::chrono::seconds(60)) {
+        if (s->rail_window_start == NEVER) {
+            s->rail_window_start = now;
+        } else if (now - s->rail_window_start >= 60 * SECOND_NS) {
             float pct[NUM_CH] = {};
             float worst = 0.0f;
             int worst_ch = 0;
@@ -1038,7 +1033,7 @@ static int process(SpcPluginInstance* inst, SpcStep* step)
                              "direct signal is overdriving the front end and the map floor is "
                              "intermod; lower the operating gain until rails stay under ~0.1%%",
                              worst_ch, static_cast<double>(worst));
-            s->rail_window_start = nowt;
+            s->rail_window_start = now;
         }
     }
     return 0;

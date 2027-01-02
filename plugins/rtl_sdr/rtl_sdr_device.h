@@ -231,6 +231,7 @@ private:
     std::atomic<uint64_t> dropped_{0};
     std::thread read_thread_;
     bool is_v4_ = false;
+    uint32_t gpios_on_ = 0;  // the supplies set_bias_tee_gpio left on, a bit each
 
     static RtlSdrApi api_;
     static spc::sdr::LibHandle dll_handle_;
